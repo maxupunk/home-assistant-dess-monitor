@@ -1,25 +1,34 @@
-"""Platform for sensor integration."""
+"""Platform for DESS Monitor sensor integration."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from homeassistant.components.sensor import SensorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from custom_components.dess_monitor.sensors.direct_sensor import DIRECT_SENSORS, generate_qpiri_sensors
-from . import HubConfigEntry
-from .sensors.direct_energy_sensors import DirectInverterOutputEnergySensor, DirectPV2EnergySensor, \
-    DirectPVEnergySensor, DirectBatteryInEnergySensor, DirectBatteryOutEnergySensor, DirectBatteryStateOfChargeSensor
-from .sensors.dynamic_sensor import *
-from .sensors.energy_sensors import *
-from .sensors.init_sensors import *
+from .const import CONF_DIRECT_REQUEST_PROTOCOL, CONF_RAW_SENSORS
+from .sensors.direct_energy_sensors import create_direct_energy_sensors
+from .sensors.direct_sensor import create_direct_sensors, generate_qpiri_sensors
+from .sensors.dynamic_sensor import create_dynamic_sensors
+from .sensors.energy_sensors import create_energy_sensors
+from .sensors.init_sensors import create_init_sensors
+
+if TYPE_CHECKING:
+    from . import HubConfigEntry
+    from .coordinators.coordinator import MainCoordinator
+    from .hub import Hub, InverterDevice
 
 
 async def async_setup_entry(
-        hass: HomeAssistant,
-        config_entry: HubConfigEntry,
-        async_add_entities: AddEntitiesCallback,
+    hass: HomeAssistant,
+    config_entry: HubConfigEntry,
+    async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Add sensors for passed config_entry in HA."""
+    """Add sensors for passed config_entry in Home Assistant."""
     hub = config_entry.runtime_data
-    new_devices = []
+    new_devices: list[SensorEntity] = []
 
     for item in hub.items:
         new_devices.extend(create_static_sensors(item, hub.coordinator))
@@ -30,107 +39,47 @@ async def async_setup_entry(
         if should_add_direct_sensors(config_entry, hub, item):
             new_devices.extend(create_direct_sensors(item, hub.direct_coordinator))
             new_devices.extend(generate_qpiri_sensors(item, hub.direct_coordinator))
-            new_devices.extend([
-                DirectPVEnergySensor(item, hub.direct_coordinator),
-                DirectPV2EnergySensor(item, hub.direct_coordinator),
-                DirectInverterOutputEnergySensor(item, hub.direct_coordinator),
-                DirectBatteryInEnergySensor(item, hub.direct_coordinator),
-                DirectBatteryOutEnergySensor(item, hub.direct_coordinator),
-                DirectBatteryStateOfChargeSensor(item, hub.direct_coordinator, hass),
-            ])
+            new_devices.extend(
+                create_direct_energy_sensors(item, hub.direct_coordinator, hass)
+            )
 
     if new_devices:
         async_add_entities(new_devices)
 
 
-def create_static_sensors(item, coordinator):
-    """Return list of static sensors for an item."""
-    sensor_classes = [
-        # Grid sensors
-        GridInputVoltageSensor,
-        GridInputFrequencySensor,
-        GridInputPowerSensor,
-
-        # PV sensors
-        PVPowerSensor,
-        PV2PowerSensor,
-        PVPowerTotalSensor,  # deprecated
-        PVEnergySensor,
-        PV2EnergySensor,
-        PVVoltageSensor,
-        PV2VoltageSensor,
-
-        # Battery sensors
-        BatteryVoltageSensor,
-        BatteryChargeSensor,
-        BatteryChargePowerSensor,
-        BatteryDischargeSensor,
-        BatteryDischargePowerSensor,
-        BatteryInEnergySensor,
-        BatteryOutEnergySensor,
-        BatteryCapacitySensor,
-
-        # Inverter sensors
-        InverterStatusSensor,
-        InverterOutputPrioritySensor,
-        InverterOutputVoltageSensor,
-        InverterOutputPowerSensor,
-        InverterOutEnergySensor,
-        InverterInEnergySensor,
-        InverterDCTemperatureSensor,
-        InverterInvTemperatureSensor,
-        InverterLoadSensor,
-
-        # Inverter config sensors
-        InverterChargePrioritySensor,
-    ]
-    return [sensor_cls(item, coordinator) for sensor_cls in sensor_classes]
-
-
-def should_add_dynamic_sensors(config_entry, hub, item):
-    return (
-            config_entry.options.get('raw_sensors', False)
-            and hub.coordinator.data is not None
-            and item.inverter_id in hub.coordinator.data
-    )
-
-
-def create_dynamic_sensors(item, coordinator):
-    """Return dynamic sensors for an item based on parameters."""
-    sensors = []
-    data = coordinator.data[item.inverter_id]
-    allowed_units = {'kW', 'W', 'A', 'V', 'HZ', '%'}
-
-    def is_valid_parameter(param):
-        return 'unit' in param and param['unit'] in allowed_units
-
-    for parameter in filter(is_valid_parameter, data.get('pars', {}).get('parameter', [])):
-        sensors.append(InverterDynamicSensor(item, coordinator, parameter, DessSensorSource.PARS_ES))
-
-    for key, params in data.get('last_data', {}).get('pars', {}).items():
-        for parameter in filter(is_valid_parameter, params):
-            sensors.append(InverterDynamicSensor(
-                item, coordinator,
-                {
-                    'par': parameter['id'],
-                    'name': parameter['par'],
-                    'val': parameter['val'],
-                    'unit': parameter['unit'],
-                },
-                DessSensorSource.SP_LAST_DATA
-            ))
+def create_static_sensors(
+    item: InverterDevice,
+    coordinator: MainCoordinator,
+) -> list[SensorEntity]:
+    """Return static value-resolving and energy sensors for an inverter."""
+    sensors: list[SensorEntity] = []
+    sensors.extend(create_init_sensors(item, coordinator))
+    sensors.extend(create_energy_sensors(item, coordinator))
     return sensors
 
 
-def should_add_direct_sensors(config_entry, hub, item):
+def should_add_dynamic_sensors(
+    config_entry: HubConfigEntry,
+    hub: Hub,
+    item: InverterDevice,
+) -> bool:
+    """Return True if raw diagnostic dynamic sensors should be registered."""
     return (
-            config_entry.options.get('direct_request_protocol', False)
-            and hub.direct_coordinator.data is not None
-            and item.inverter_id in hub.direct_coordinator.data
+        bool(config_entry.options.get(CONF_RAW_SENSORS, False))
+        and isinstance(hub.coordinator.data, dict)
+        and item.inverter_id in hub.coordinator.data
     )
 
 
-def create_direct_sensors(item, coordinator):
-    """Return direct protocol-based sensors for an item."""
-    direct_sensor_classes = DIRECT_SENSORS
-    return [sensor_cls(item, coordinator) for sensor_cls in direct_sensor_classes]
+def should_add_direct_sensors(
+    config_entry: HubConfigEntry,
+    hub: Hub,
+    item: InverterDevice,
+) -> bool:
+    """Return True if direct-protocol sensors should be registered."""
+    return (
+        bool(config_entry.options.get(CONF_DIRECT_REQUEST_PROTOCOL, False))
+        and hub.direct_coordinator is not None
+        and isinstance(hub.direct_coordinator.data, dict)
+        and item.inverter_id in hub.direct_coordinator.data
+    )

@@ -1,389 +1,337 @@
-from datetime import datetime
+"""Direct protocol energy integration and virtual SoC sensors."""
 
-from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass, RestoreSensor
-from homeassistant.const import EntityCategory, UnitOfEnergy, PERCENTAGE
-from homeassistant.core import callback
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import logging
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.components.sensor import (
+    RestoreSensor,
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+)
+from homeassistant.const import PERCENTAGE
+from homeassistant.core import Event, HomeAssistant, State, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import slugify
 
-from custom_components.dess_monitor.sensors.direct_sensor import DirectTypedSensorBase
+from ..const import DOMAIN
+from ..entity import DessMonitorEntity
+from .base_energy import DessEnergySensorBase
+from .energy_integrator import VirtualSocCalculator
+
+if TYPE_CHECKING:
+    from ..coordinators.direct_coordinator import DirectCoordinator
+    from ..hub import InverterDevice
+
+_LOGGER = logging.getLogger(__name__)
 
 
-class DirectEnergySensorBase(RestoreSensor, DirectTypedSensorBase):
-    _attr_device_class = SensorDeviceClass.ENERGY
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_unit_of_measurement = UnitOfEnergy.WATT_HOUR
-    _attr_native_unit_of_measurement = UnitOfEnergy.WATT_HOUR
-    _attr_suggested_display_precision = 0
-    _sensor_option_display_precision = 0
+def _extract_section_float(
+    data: dict[str, Any],
+    section_name: str,
+    key: str,
+) -> float | None:
+    """Safely extract a float from a direct coordinator payload section."""
+    section = data.get(section_name)
+    if not isinstance(section, dict):
+        return None
+    raw = section.get(key)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _direct_pv_power(data: dict[str, Any]) -> float | None:
+    return _extract_section_float(data, "qpigs", "pv_charging_power")
+
+
+def _direct_pv2_power(data: dict[str, Any]) -> float | None:
+    current = _extract_section_float(data, "qpigs2", "pv_current")
+    voltage = _extract_section_float(data, "qpigs2", "pv_voltage")
+    if current is None or voltage is None:
+        return None
+    return current * voltage
+
+
+def _direct_inverter_output_power(data: dict[str, Any]) -> float | None:
+    return _extract_section_float(data, "qpigs", "output_active_power")
+
+
+def _direct_battery_in_power(data: dict[str, Any]) -> float | None:
+    """Compute battery charging power; return 0.0 when idle to prevent stale-power integration."""
+    current = _extract_section_float(data, "qpigs", "battery_charging_current")
+    voltage = _extract_section_float(data, "qpiri", "bulk_charging_voltage")
+    if current is None or voltage is None:
+        return None
+    return current * voltage if current > 0.0 else 0.0
+
+
+def _direct_battery_out_power(data: dict[str, Any]) -> float | None:
+    """Compute battery discharging power; return 0.0 when idle to prevent stale-power integration."""
+    current = _extract_section_float(data, "qpigs", "battery_discharge_current")
+    voltage = _extract_section_float(data, "qpigs", "battery_voltage")
+    if current is None or voltage is None:
+        return None
+    return current * voltage if current > 0.0 else 0.0
+
+
+@dataclass(frozen=True, kw_only=True)
+class DirectEnergySensorDescription(SensorEntityDescription):
+    """Describes a direct-protocol energy integration sensor."""
+
+    sensor_suffix: str
+    name_suffix: str
+    power_fn: Callable[[dict[str, Any]], float | None]
+
+
+class DirectEnergySensor(DessEnergySensorBase):
+    """Energy sensor integrating power computed from direct protocol payloads."""
+
+    entity_description: DirectEnergySensorDescription
 
     def __init__(
-            self,
-            inverter_device,
-            coordinator,
-            data_section: str,
-            data_key: str,
-            sensor_suffix: str = "",
-            name_suffix: str = "",
-    ):
-        # Инициализируем как DirectTypedSensorBase (он выставит unique_id и имя)
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section,
-            data_key,
-            sensor_suffix,
-            name_suffix,
+        self,
+        inverter_device: InverterDevice,
+        coordinator: DirectCoordinator,
+        description: DirectEnergySensorDescription,
+    ) -> None:
+        """Initialize the direct energy integration sensor."""
+        super().__init__(inverter_device, coordinator)
+        self.entity_description = description
+        self._attr_unique_id = (
+            f"{self._inverter_device.inverter_id}_direct_{description.sensor_suffix}"
         )
-        # Гарантируем, что _attr_native_value сразу — число, а не None
-        self._attr_native_value = 0.0
-
-        # Для интеграции
-        self._prev_power = None
-        self._prev_ts = datetime.now()
-        self._restored = False
-
-    async def async_added_to_hass(self) -> None:
-        # При восстановлении из базы кладём значение, но если оно None — ставим 0
-        last_data = await self.async_get_last_extra_data()
-        if last_data is not None:
-            restored = last_data.as_dict().get("native_value", None)
-            # Если в базе было None, заменяем на 0
-            self._attr_native_value = float(restored) if restored is not None else 0.0
-        else:
-            self._attr_native_value = 0.0
-
-        self._restored = True
-        await super().async_added_to_hass()
-
-    @property
-    def available(self) -> bool:
-        """Сенсор доступен, только если устройство в сети и значение восстановлено."""
-        return super().available and self._restored
-
-    def update_energy_value(self, current_value: float):
-        now = datetime.now()
-        elapsed_seconds = (now - self._prev_ts).total_seconds()
-
-        # Гарантируем, что self._attr_native_value не None
-        if self._attr_native_value is None:
-            self._attr_native_value = 0.0
-
-        if self._prev_power is not None:
-            # Добавляем накопленную энергию (усреднённая мощность за период)
-            self._attr_native_value += (elapsed_seconds / 3600) * (self._prev_power + current_value) / 2
-
-        # Обновляем предыдущее значение мощности и время
-        self._prev_power = current_value
-        self._prev_ts = now
-        self.async_write_ha_state()
+        self._attr_name = f"{self._inverter_device.name} Direct {description.name_suffix}"
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        """Каждое обновление координатора — берём свежую мощность и накапливаем энергию."""
-        section = self.data.get(self.data_section, {})
-        raw = section.get(self.data_key)
+        """Compute power sample and integrate into energy total."""
+        data = self.data
+        if data is None:
+            return
         try:
-            power = float(raw)
-        except (TypeError, ValueError):
+            power = self.entity_description.power_fn(data)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "Error resolving direct energy power for %s: %s",
+                self._attr_unique_id,
+                err,
+            )
             power = None
 
-        if power is not None:
-            self.update_energy_value(power)
-
-        # Обновляем state (даже если power оказался None, рисуем текущее значение накопленной энергии)
-        self.async_write_ha_state()
+        self.update_energy_value(power)
 
 
-class DirectPVEnergySensor(DirectEnergySensorBase):
-    """Энергия по мощности PV (qpigs['pv_charging_power'])."""
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(
-            inverter_device=inverter_device,
-            coordinator=coordinator,
-            data_section="qpigs",
-            data_key="pv_charging_power",
-            sensor_suffix="direct_pv_power_energy",
-            name_suffix="PV Power Energy",
-        )
-
-
-class DirectPV2EnergySensor(DirectEnergySensorBase):
-    """Энергия по мощности PV2 (qpigs2['pv_current']*['pv_voltage'])."""
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(
-            inverter_device=inverter_device,
-            coordinator=coordinator,
-            data_section="qpigs2",
-            data_key="pv2_power",
-            sensor_suffix="direct_pv2_power_energy",
-            name_suffix="PV2 Power Energy",
-        )
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        try:
-            sec = self.data["qpigs2"]
-            power = float(sec["pv_current"]) * float(sec["pv_voltage"])
-        except (KeyError, ValueError, TypeError):
-            power = None
-
-        if power is not None:
-            self.update_energy_value(power)
-        self.async_write_ha_state()
+# Preserve exact legacy suffixes (including historical double `_direct_direct_` prefixes)
+DIRECT_ENERGY_SENSOR_DESCRIPTIONS: tuple[DirectEnergySensorDescription, ...] = (
+    DirectEnergySensorDescription(
+        key="direct_pv_power_energy",
+        sensor_suffix="direct_pv_power_energy",
+        name_suffix="PV Power Energy",
+        power_fn=_direct_pv_power,
+    ),
+    DirectEnergySensorDescription(
+        key="direct_pv2_power_energy",
+        sensor_suffix="direct_pv2_power_energy",
+        name_suffix="PV2 Power Energy",
+        power_fn=_direct_pv2_power,
+    ),
+    DirectEnergySensorDescription(
+        key="direct_inverter_out_power_energy",
+        sensor_suffix="direct_inverter_out_power_energy",
+        name_suffix="Inverter Out Power Energy",
+        power_fn=_direct_inverter_output_power,
+    ),
+    DirectEnergySensorDescription(
+        key="battery_in_power_energy",
+        sensor_suffix="battery_in_power_energy",
+        name_suffix="Battery In Energy",
+        power_fn=_direct_battery_in_power,
+    ),
+    DirectEnergySensorDescription(
+        key="battery_out_power_energy",
+        sensor_suffix="battery_out_power_energy",
+        name_suffix="Battery Out Energy",
+        power_fn=_direct_battery_out_power,
+    ),
+)
 
 
-class DirectInverterOutputEnergySensor(DirectEnergySensorBase):
-    """Энергия по мощности выхода инвертора (qpigs['output_active_power'])."""
+class DirectBatteryStateOfChargeSensor(RestoreSensor, DessMonitorEntity):
+    """Virtual battery State of Charge (%) sensor driven by direct-protocol metrics."""
 
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(
-            inverter_device=inverter_device,
-            coordinator=coordinator,
-            data_section="qpigs",
-            data_key="output_active_power",
-            sensor_suffix="direct_inverter_out_power_energy",
-            name_suffix="Inverter Out Power Energy",
-        )
-
-
-class DirectOutputApparentEnergySensor(DirectEnergySensorBase):
-    """Энергия по кажущейся мощности (qpigs['output_apparent_power'])."""
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(
-            inverter_device=inverter_device,
-            coordinator=coordinator,
-            data_section="qpigs",
-            data_key="output_apparent_power",
-            sensor_suffix="direct_output_apparent_power_energy",
-            name_suffix="Apparent Power Energy",
-        )
-
-
-class DirectBatteryInEnergySensor(DirectEnergySensorBase):
-    """Энергия по мощности зарядки батареи (battery_charging_current * battery_voltage)."""
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(
-            inverter_device=inverter_device,
-            coordinator=coordinator,
-            data_section="qpigs",
-            data_key="battery_charging_current",
-            sensor_suffix="battery_in_power_energy",
-            name_suffix="Battery In Energy",
-        )
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """
-        При обновлении координатора вычисляем мощность зарядки (A * V),
-        и если она > 0, накапливаем энергию.
-        """
-        try:
-            qpigs = self.data.get("qpigs", {})
-            qpiri = self.data.get("qpiri", {})
-            current = float(qpigs.get("battery_charging_current", 0))
-            voltage = float(qpiri.get("bulk_charging_voltage", 0))
-            power = current * voltage if current > 0 else None
-        except (KeyError, ValueError, TypeError):
-            power = None
-
-        if power is not None:
-            self.update_energy_value(power)
-
-        # Обновляем state (накопленную энергию), даже если power оказался None
-        self.async_write_ha_state()
-
-
-class DirectBatteryOutEnergySensor(DirectEnergySensorBase):
-    """Энергия по мощности разрядки батареи (battery_discharge_current * battery_voltage)."""
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(
-            inverter_device=inverter_device,
-            coordinator=coordinator,
-            data_section="qpigs",
-            data_key="battery_discharge_current",
-            sensor_suffix="battery_out_power_energy",
-            name_suffix="Battery Out Energy",
-        )
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """
-        При обновлении координатора вычисляем мощность разрядки (A * V),
-        и если она > 0, накапливаем энергию.
-        """
-        try:
-            qpigs = self.data.get("qpigs", {})
-            current = float(qpigs.get("battery_discharge_current", 0))
-            voltage = float(qpigs.get("battery_voltage", 0))
-            power = current * voltage if current > 0 else None
-        except (KeyError, ValueError, TypeError):
-            power = None
-
-        if power is not None:
-            self.update_energy_value(power)
-
-        # Обновляем state (накопленную энергию), даже если power оказался None
-        self.async_write_ha_state()
-
-
-class DirectBatteryStateOfChargeSensor(RestoreSensor, DirectTypedSensorBase):
     _attr_device_class = SensorDeviceClass.BATTERY
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_suggested_display_precision = 1
 
-    def __init__(self, inverter_device, coordinator, hass):
-        super().__init__(
-            inverter_device=inverter_device,
-            coordinator=coordinator,
-            data_section="qpigs",
-            data_key="battery_voltage",
-            sensor_suffix="battery_state_of_charge",
-            name_suffix="Battery State of Charge",
+    def __init__(
+        self,
+        inverter_device: InverterDevice,
+        coordinator: DirectCoordinator,
+        hass: HomeAssistant | None = None,
+    ) -> None:
+        """Initialize the virtual SoC sensor without registering listeners prematurely."""
+        super().__init__(inverter_device, coordinator)
+        self._attr_unique_id = (
+            f"{self._inverter_device.inverter_id}_direct_battery_state_of_charge"
         )
-        self._accumulated_energy_wh = 100.0
-        self._prev_power = None
-        self._prev_ts = datetime.now()
+        self._attr_name = f"{self._inverter_device.name} Direct Battery State of Charge"
+        self._calculator = VirtualSocCalculator()
         self._restored = False
-        self._hass = hass
+        self._capacity_entity_id: str | None = None
+        self._initial_hass = hass
+
+    def _resolve_capacity_entity_id(self) -> str:
+        """Resolve companion battery capacity number entity via registry, with slug fallback."""
+        hass = self.hass or self._initial_hass
+        capacity_unique_id = f"{self._inverter_device.inverter_id}_battery_capacity_wh"
+        if hass is not None:
+            try:
+                registry = er.async_get(hass)
+                entity_id = registry.async_get_entity_id(
+                    "number",
+                    DOMAIN,
+                    capacity_unique_id,
+                )
+                if entity_id:
+                    return entity_id
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Entity registry lookup failed for %s: %s", capacity_unique_id, err)
 
         device_slug = slugify(self._inverter_device.name)
-        self._capacity_entity_id = f"number.{device_slug}_vsoc_battery_capacity"
-        self._battery_capacity_wh = None
-
-        async_track_state_change_event(
-            self._hass,
-            [self._capacity_entity_id],
-            self._handle_battery_capacity_change,
-        )
+        return f"number.{device_slug}_vsoc_battery_capacity"
 
     async def async_added_to_hass(self) -> None:
-        state = self._hass.states.get(self._capacity_entity_id)
-        self._update_battery_capacity_from_state(state)
+        """Restore persisted SoC state and attach lifecycle-managed capacity listener."""
+        self._capacity_entity_id = self._resolve_capacity_entity_id()
 
-        last_data = await self.async_get_last_extra_data()
-        if last_data is not None:
-            restored = last_data.as_dict().get("native_value", None)
-            self._attr_native_value = float(restored) if restored is not None else None
-        else:
-            self._attr_native_value = None
+        hass = self.hass or self._initial_hass
+        if hass is not None:
+            state = hass.states.get(self._capacity_entity_id)
+            self._apply_capacity_state(state, write_state=False)
+
+        restored_val: Any = None
+        if (last_data := await self.async_get_last_extra_data()) is not None:
+            restored_val = last_data.as_dict().get("native_value")
+
+        self._attr_native_value = self._calculator.restore_soc(restored_val)
         self._restored = True
+
+        if hass is not None:
+            self.async_on_remove(
+                async_track_state_change_event(
+                    hass,
+                    [self._capacity_entity_id],
+                    self._handle_battery_capacity_change,
+                )
+            )
+
         await super().async_added_to_hass()
+
+    def _get_qpiri_voltage(self, key: str) -> float | None:
+        """Return a positive voltage value from the qpiri payload section, or None."""
+        data = self.data
+        if data is None:
+            return None
+        voltage = _extract_section_float(data, "qpiri", key)
+        if voltage is not None and voltage > 0.0:
+            return voltage
+        return None
 
     @property
     def available(self) -> bool:
-        # Доступен только если восстановлен и емкость задана положительно
-        bulk_voltage = self.get_bulk_charging_voltage()
-        return super().available and self._restored and (
-                    self._battery_capacity_wh is not None and self._battery_capacity_wh > 0) and (
-                    bulk_voltage is not None)
+        """Return True when restored, capacity is configured, and bulk voltage is known."""
+        return (
+            super().available
+            and self._restored
+            and self._calculator.has_valid_capacity
+            and self._get_qpiri_voltage("bulk_charging_voltage") is not None
+        )
 
     @callback
-    def _handle_battery_capacity_change(self, event):
+    def _handle_battery_capacity_change(self, event: Event) -> None:
+        """Handle updates to the companion battery capacity number entity."""
         state = event.data.get("new_state")
-        self._update_battery_capacity_from_state(state)
+        self._apply_capacity_state(state, write_state=True)
 
-    def _update_battery_capacity_from_state(self, state):
-        if state is None:
-            self._battery_capacity_wh = None
-            self._attr_native_value = None
-            self.async_write_ha_state()
-            return
-        try:
-            value = float(state.state)
-            if value <= 0:
-                self._battery_capacity_wh = None
-                self._attr_native_value = None
-            else:
-                self._battery_capacity_wh = value
-        except (ValueError, TypeError):
-            self._battery_capacity_wh = None
-            self._attr_native_value = None
-        self.async_write_ha_state()
-
-    def get_bulk_charging_voltage(self) -> float | None:
-        try:
-            qpiri = self.data.get("qpiri", {})
-            voltage = float(qpiri.get("bulk_charging_voltage"))
-            if voltage > 0:
-                return voltage
-        except (KeyError, ValueError, TypeError):
-            pass
-        return None
-
-    def get_floating_charging_voltage(self) -> float | None:
-        try:
-            qpiri = self.data.get("qpiri", {})
-            voltage = float(qpiri.get("float_charging_voltage"))
-            if voltage > 0:
-                return voltage
-        except (KeyError, ValueError, TypeError):
-            pass
-        return None
-
-    def update_soc(self, current_power: float, current_voltage: float):
-        if self._battery_capacity_wh is None or self._battery_capacity_wh <= 0:
-            # Не считаем, если емкость не задана
-            self._attr_native_value = None
-            self.async_write_ha_state()
-            return
-
-        bulk_voltage = self.get_bulk_charging_voltage()
-        floating_voltage = self.get_floating_charging_voltage()
-        if bulk_voltage is None:
-            self._attr_native_value = None
-            self.async_write_ha_state()
-            return
-
-        now = datetime.now()
-        elapsed_seconds = (now - self._prev_ts).total_seconds()
-
-        if self._prev_power is not None:
-            energy_increment = (elapsed_seconds / 3600) * (self._prev_power + current_power) / 2
-            self._accumulated_energy_wh += energy_increment
-
-        self._prev_power = current_power
-        self._prev_ts = now
-
-        max_capacity = self._battery_capacity_wh
-
-        if current_voltage >= bulk_voltage or (
-                current_voltage >= floating_voltage and 0 < current_power <= 2 * bulk_voltage):
-            soc_percent = 100.0
-            self._accumulated_energy_wh = max_capacity
+    def _apply_capacity_state(
+        self,
+        state: State | None,
+        *,
+        write_state: bool,
+    ) -> None:
+        """Parse battery capacity from HA state object and update calculator."""
+        raw_state = state.state if state is not None else None
+        if raw_state in (None, "unknown", "unavailable"):
+            capacity = self._calculator.set_capacity(None)
         else:
-            if self._accumulated_energy_wh < 0:
-                self._accumulated_energy_wh = 0.0
-            elif self._accumulated_energy_wh > max_capacity:
-                self._accumulated_energy_wh = max_capacity
+            capacity = self._calculator.set_capacity(raw_state)
 
-            soc_percent = (self._accumulated_energy_wh / max_capacity) * 100
+        if capacity is None:
+            self._attr_native_value = None
 
-        soc_percent = max(0.0, min(100.0, soc_percent))
-
-        self._attr_native_value = soc_percent
-        self.async_write_ha_state()
+        if write_state:
+            self.async_write_ha_state()
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        section = self.data.get(self.data_section, {})
-        try:
-            current_voltage = float(section.get("battery_voltage", 0))
-            charging_current = float(section.get("battery_charging_current", 0))
-            discharging_current = float(section.get("battery_discharge_current", 0))
-            power = 0.0
-            if charging_current > 0:
-                power = charging_current * current_voltage
-            elif discharging_current > 0:
-                power = -discharging_current * current_voltage
+        """Update virtual SoC from direct coordinator battery telemetry."""
+        data = self.data
+        if data is None:
+            return
 
-            self.update_soc(power, current_voltage)
-        except (KeyError, ValueError, TypeError):
+        current_voltage = _extract_section_float(data, "qpigs", "battery_voltage")
+        charging_current = _extract_section_float(data, "qpigs", "battery_charging_current") or 0.0
+        discharging_current = _extract_section_float(data, "qpigs", "battery_discharge_current") or 0.0
+
+        if current_voltage is None:
             self._attr_native_value = None
             self.async_write_ha_state()
+            return
+
+        power = VirtualSocCalculator.compute_battery_power(
+            charging_current=charging_current,
+            discharging_current=discharging_current,
+            voltage=current_voltage,
+        )
+        bulk_voltage = self._get_qpiri_voltage("bulk_charging_voltage")
+        floating_voltage = self._get_qpiri_voltage("float_charging_voltage")
+
+        self._attr_native_value = self._calculator.update(
+            current_power_w=power,
+            current_voltage=current_voltage,
+            bulk_voltage=bulk_voltage,
+            floating_voltage=floating_voltage,
+        )
+        self.async_write_ha_state()
+
+
+def create_direct_energy_sensors(
+    inverter_device: InverterDevice,
+    coordinator: DirectCoordinator,
+    hass: HomeAssistant | None = None,
+) -> list[SensorEntity]:
+    """Create all direct-protocol energy integration sensors and virtual SoC sensor."""
+    sensors: list[SensorEntity] = [
+        DirectEnergySensor(inverter_device, coordinator, description)
+        for description in DIRECT_ENERGY_SENSOR_DESCRIPTIONS
+    ]
+    sensors.append(DirectBatteryStateOfChargeSensor(inverter_device, coordinator, hass))
+    return sensors
+
+
+__all__ = [
+    "DIRECT_ENERGY_SENSOR_DESCRIPTIONS",
+    "DirectBatteryStateOfChargeSensor",
+    "DirectEnergySensor",
+    "DirectEnergySensorDescription",
+    "create_direct_energy_sensors",
+]

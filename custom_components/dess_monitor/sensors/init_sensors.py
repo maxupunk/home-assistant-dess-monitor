@@ -1,224 +1,425 @@
-from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, SensorStateClass
-from homeassistant.const import UnitOfElectricPotential, UnitOfPower, PERCENTAGE, UnitOfFrequency, \
-    UnitOfElectricCurrent, EntityCategory, UnitOfTemperature, UnitOfEnergy
+"""Static value-resolving sensors for DESS Monitor."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import logging
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfElectricCurrent,
+    UnitOfElectricPotential,
+    UnitOfEnergy,
+    UnitOfFrequency,
+    UnitOfPower,
+    UnitOfTemperature,
+)
 from homeassistant.core import callback
-from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from custom_components.dess_monitor.api.resolvers.data_resolvers import *
-from custom_components.dess_monitor.const import DOMAIN
-from custom_components.dess_monitor.coordinators.coordinator import MainCoordinator
-from custom_components.dess_monitor.hub import InverterDevice
+from ..api.resolvers.data_resolvers import (
+    resolve_active_load_percentage,
+    resolve_active_load_power,
+    resolve_battery_capacity,
+    resolve_battery_charging_current,
+    resolve_battery_charging_power,
+    resolve_battery_discharge_current,
+    resolve_battery_discharge_power,
+    resolve_battery_voltage,
+    resolve_charge_priority,
+    resolve_dc_module_temperature,
+    resolve_grid_frequency,
+    resolve_grid_in_power,
+    resolve_grid_input_voltage,
+    resolve_grid_output_voltage,
+    resolve_inv_temperature,
+    resolve_output_priority,
+    resolve_pv2_power,
+    resolve_pv2_voltage,
+    resolve_pv_power,
+    resolve_pv_voltage,
+)
+from ..entity import DessMonitorEntity
+
+if TYPE_CHECKING:
+    from ..coordinators.coordinator import MainCoordinator
+    from ..hub import InverterDevice
+
+_LOGGER = logging.getLogger(__name__)
+
+INVERTER_STATUS_OPTIONS: tuple[str, ...] = (
+    "NORMAL",
+    "OFFLINE",
+    "FAULT",
+    "STANDBY",
+    "WARNING",
+)
+OUTPUT_PRIORITY_OPTIONS: tuple[str, ...] = (
+    "Utility",
+    "Solar",
+    "SBU",
+    "SUB",
+    "SUF",
+)
+CHARGE_PRIORITY_OPTIONS: tuple[str, ...] = (
+    "Utility First",
+    "PV First",
+    "PV Is At The Same Level As Utility",
+    "Only PV",
+    "None",
+)
 
 
-class SensorBase(CoordinatorEntity, SensorEntity):
-    def __init__(
-            self,
-            inverter_device: InverterDevice,
-            coordinator: MainCoordinator
-    ):
-        super().__init__(coordinator)
-        self._inverter_device = inverter_device
+def _resolve_pv_total_energy(
+    data: dict[str, Any],
+    _device_data: dict[str, Any],
+) -> Any:
+    """Safely extract total PV energy from device metadata."""
+    device = data.get("device")
+    if not isinstance(device, dict):
+        return None
+    return device.get("energyTotal")
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        return {
-            "identifiers": {(DOMAIN, self._inverter_device.inverter_id)},
-            "name": self._inverter_device.name,
-            "sw_version": self._inverter_device.firmware_version,
-            "model": self._inverter_device.device_data['pn'],
-            "serial_number": self._inverter_device.device_data['sn'],
-            "hw_version": self._inverter_device.device_data['devcode'],
-            "model_id": self._inverter_device.device_data['devaddr'],
-            "manufacturer": 'ESS'
-        }
 
-    @property
-    def available(self) -> bool:
-        return (
-                self._inverter_device.online and
-                self._inverter_device.hub.online
-        )
+def _resolve_inverter_status(
+    data: dict[str, Any],
+    _device_data: dict[str, Any],
+) -> str | None:
+    """Safely map numeric inverter status code to enum option string."""
+    device = data.get("device")
+    if not isinstance(device, dict):
+        return None
+    status = device.get("status")
+    if isinstance(status, int) and 0 <= status < len(INVERTER_STATUS_OPTIONS):
+        return INVERTER_STATUS_OPTIONS[status]
+    return None
 
-    @property
-    def data(self):
-        return self.coordinator.data[self._inverter_device.inverter_id]
+
+@dataclass(frozen=True, kw_only=True)
+class DessSensorEntityDescription(SensorEntityDescription):
+    """Describes a DESS Monitor static value-resolving sensor."""
+
+    name_suffix: str
+    unique_suffix: str
+    value_fn: Callable[[dict[str, Any], dict[str, Any]], Any]
+
+
+class SensorBase(DessMonitorEntity, SensorEntity):
+    """Base sensor class for DESS Monitor coordinator-backed sensors."""
 
 
 class ValueResolvingSensor(SensorBase):
+    """Sensor whose state is computed by a resolver description."""
+
+    entity_description: DessSensorEntityDescription
+
     def __init__(
-            self,
-            inverter_device: InverterDevice,
-            coordinator: MainCoordinator,
-            name_suffix: str,
-            unique_suffix: str,
-            resolve_fn,
-            device_class: SensorDeviceClass,
-            unit,
-            precision: int = 0,
-            entity_category=None,
-            state_class=None
-    ):
-        super().__init__(
-            inverter_device=inverter_device,
-            coordinator=coordinator
+        self,
+        inverter_device: InverterDevice,
+        coordinator: MainCoordinator,
+        description: DessSensorEntityDescription,
+    ) -> None:
+        """Initialize the sensor from its description."""
+        super().__init__(inverter_device, coordinator)
+        self.entity_description = description
+        self._attr_name = f"{inverter_device.name} {description.name_suffix}"
+        self._attr_unique_id = (
+            f"{inverter_device.inverter_id}_{description.unique_suffix}"
         )
-        self._attr_name = f"{inverter_device.name} {name_suffix}"
-        self._attr_unique_id = f"{inverter_device.inverter_id}_{unique_suffix}"
-        self._resolve_fn = resolve_fn
-        self._attr_device_class = device_class
-        self._attr_native_unit_of_measurement = unit
-        self._attr_unit_of_measurement = unit
-        self._attr_suggested_display_precision = precision
-        self._sensor_option_display_precision = precision
+        if description.options is not None:
+            self._attr_options = list(description.options)
+        self._update_native_value()
 
-        if entity_category is not None:
-            self._attr_entity_category = entity_category
+    def _update_native_value(self) -> None:
+        """Resolve and assign native_value safely from current coordinator data."""
+        data = self.data
+        if data is None:
+            return
+        try:
+            value = self.entity_description.value_fn(
+                data,
+                self._inverter_device.device_data,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "Error resolving sensor %s: %s",
+                self._attr_unique_id,
+                err,
+            )
+            value = None
 
-        if state_class is not None:
-            self._attr_state_class = state_class
+        if (
+            self.entity_description.device_class == SensorDeviceClass.ENUM
+            and isinstance(value, str)
+            and self._attr_options is not None
+            and value not in self._attr_options
+        ):
+            self._attr_options = [*self._attr_options, value]
+
+        self._attr_native_value = value
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._attr_native_value = self._resolve_fn(
-            self.data,
-            self._inverter_device.device_data
-        )
+        """Handle updated data from the coordinator."""
+        self._update_native_value()
         self.async_write_ha_state()
 
 
-class BatteryVoltageSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Battery Voltage", "battery", resolve_battery_voltage,
-                         SensorDeviceClass.VOLTAGE, UnitOfElectricPotential.VOLT, 1)
+STATIC_SENSOR_DESCRIPTIONS: tuple[DessSensorEntityDescription, ...] = (
+    # Grid sensors
+    DessSensorEntityDescription(
+        key="grid_in_voltage",
+        name_suffix="Grid In Voltage",
+        unique_suffix="grid_in_voltage",
+        value_fn=resolve_grid_input_voltage,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=0,
+    ),
+    DessSensorEntityDescription(
+        key="grid_in_frequency",
+        name_suffix="Grid In Frequency",
+        unique_suffix="grid_in_frequency",
+        value_fn=resolve_grid_frequency,
+        device_class=SensorDeviceClass.FREQUENCY,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfFrequency.HERTZ,
+        suggested_display_precision=2,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    DessSensorEntityDescription(
+        key="grid_in_power",
+        name_suffix="Grid In Power",
+        unique_suffix="grid_in_power",
+        value_fn=resolve_grid_in_power,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    # PV sensors
+    DessSensorEntityDescription(
+        key="pv_power",
+        name_suffix="PV Power",
+        unique_suffix="pv_power",
+        value_fn=resolve_pv_power,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DessSensorEntityDescription(
+        key="pv2_power",
+        name_suffix="PV2 Power",
+        unique_suffix="pv2_power",
+        value_fn=resolve_pv2_power,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DessSensorEntityDescription(
+        key="pv_total_energy",
+        name_suffix="PV Total Energy",
+        unique_suffix="pv_total_energy",
+        value_fn=_resolve_pv_total_energy,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=3,
+        state_class=SensorStateClass.TOTAL,
+    ),
+    DessSensorEntityDescription(
+        key="pv_voltage",
+        name_suffix="PV Voltage",
+        unique_suffix="pv_voltage",
+        value_fn=resolve_pv_voltage,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=0,
+    ),
+    DessSensorEntityDescription(
+        key="pv2_voltage",
+        name_suffix="PV2 Voltage",
+        unique_suffix="pv2_voltage",
+        value_fn=resolve_pv2_voltage,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=0,
+    ),
+    # Battery sensors
+    DessSensorEntityDescription(
+        key="battery",
+        name_suffix="Battery Voltage",
+        unique_suffix="battery",
+        value_fn=resolve_battery_voltage,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+    ),
+    DessSensorEntityDescription(
+        key="battery_charge_current",
+        name_suffix="Battery Charge Current",
+        unique_suffix="battery_charge_current",
+        value_fn=resolve_battery_charging_current,
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=1,
+    ),
+    DessSensorEntityDescription(
+        key="battery_charge_power",
+        name_suffix="Battery Charge Power",
+        unique_suffix="battery_charge_power",
+        value_fn=resolve_battery_charging_power,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DessSensorEntityDescription(
+        key="battery_discharge_current",
+        name_suffix="Battery Discharge Current",
+        unique_suffix="battery_discharge_current",
+        value_fn=resolve_battery_discharge_current,
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=1,
+    ),
+    DessSensorEntityDescription(
+        key="battery_discharge_power",
+        name_suffix="Battery Discharge Power",
+        unique_suffix="battery_discharge_power",
+        value_fn=resolve_battery_discharge_power,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DessSensorEntityDescription(
+        key="battery_capacity",
+        name_suffix="Battery Capacity",
+        unique_suffix="battery_capacity",
+        value_fn=resolve_battery_capacity,
+        device_class=SensorDeviceClass.BATTERY,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=0,
+    ),
+    # Inverter sensors
+    DessSensorEntityDescription(
+        key="status",
+        name_suffix="Status",
+        unique_suffix="status",
+        value_fn=_resolve_inverter_status,
+        device_class=SensorDeviceClass.ENUM,
+        options=list(INVERTER_STATUS_OPTIONS),
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    DessSensorEntityDescription(
+        key="output_priority",
+        name_suffix="Output Priority",
+        unique_suffix="output_priority",
+        value_fn=resolve_output_priority,
+        device_class=SensorDeviceClass.ENUM,
+        options=list(OUTPUT_PRIORITY_OPTIONS),
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    DessSensorEntityDescription(
+        key="inverter_out_voltage",
+        name_suffix="Inverter Out Voltage",
+        unique_suffix="inverter_out_voltage",
+        value_fn=resolve_grid_output_voltage,
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=0,
+    ),
+    DessSensorEntityDescription(
+        key="inverter_out_power",
+        name_suffix="Inverter Out Power",
+        unique_suffix="inverter_out_power",
+        value_fn=resolve_active_load_power,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DessSensorEntityDescription(
+        key="inverter_dc_temperature",
+        name_suffix="Inverter DC Temperature",
+        unique_suffix="inverter_dc_temperature",
+        value_fn=resolve_dc_module_temperature,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    DessSensorEntityDescription(
+        key="inverter_inv_temperature",
+        name_suffix="Inverter INV Temperature",
+        unique_suffix="inverter_inv_temperature",
+        value_fn=resolve_inv_temperature,
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    DessSensorEntityDescription(
+        key="inverter_load",
+        name_suffix="Inverter Load",
+        unique_suffix="inverter_load",
+        value_fn=resolve_active_load_percentage,
+        device_class=SensorDeviceClass.POWER_FACTOR,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=0,
+    ),
+    # Inverter config sensors
+    DessSensorEntityDescription(
+        key="charge_priority",
+        name_suffix="Charge Priority",
+        unique_suffix="charge_priority",
+        value_fn=resolve_charge_priority,
+        device_class=SensorDeviceClass.ENUM,
+        options=list(CHARGE_PRIORITY_OPTIONS),
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+)
 
 
-class PVPowerSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "PV Power", "pv_power", resolve_pv_power,
-                         SensorDeviceClass.POWER, UnitOfPower.WATT)
+def create_init_sensors(
+    inverter_device: InverterDevice,
+    coordinator: MainCoordinator,
+) -> list[ValueResolvingSensor]:
+    """Create all static value-resolving sensors for an inverter device."""
+    return [
+        ValueResolvingSensor(inverter_device, coordinator, description)
+        for description in STATIC_SENSOR_DESCRIPTIONS
+    ]
 
 
-class PVVoltageSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "PV Voltage", "pv_voltage", resolve_pv_voltage,
-                         SensorDeviceClass.VOLTAGE, UnitOfElectricPotential.VOLT)
-
-
-class PV2PowerSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "PV2 Power", "pv2_power", resolve_pv2_power,
-                         SensorDeviceClass.POWER, UnitOfPower.WATT)
-
-
-class PV2VoltageSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "PV2 Voltage", "pv2_voltage", resolve_pv2_voltage,
-                         SensorDeviceClass.VOLTAGE, UnitOfElectricPotential.VOLT)
-
-
-class GridInputVoltageSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Grid In Voltage", "grid_in_voltage", resolve_grid_input_voltage,
-                         SensorDeviceClass.VOLTAGE, UnitOfElectricPotential.VOLT)
-
-
-class InverterOutputVoltageSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Inverter Out Voltage", "inverter_out_voltage",
-                         resolve_grid_output_voltage, SensorDeviceClass.VOLTAGE, UnitOfElectricPotential.VOLT)
-
-
-class InverterOutputPowerSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Inverter Out Power", "inverter_out_power",
-                         resolve_active_load_power, SensorDeviceClass.POWER, UnitOfPower.WATT)
-
-
-class InverterLoadSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Inverter Load", "inverter_load", resolve_active_load_percentage,
-                         SensorDeviceClass.POWER_FACTOR, PERCENTAGE)
-
-
-class BatteryCapacitySensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Battery Capacity", "battery_capacity", resolve_battery_capacity,
-                         SensorDeviceClass.BATTERY, PERCENTAGE)
-
-
-class GridInputPowerSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Grid In Power", "grid_in_power", resolve_grid_in_power,
-                         SensorDeviceClass.POWER, UnitOfPower.WATT)
-
-
-class GridInputFrequencySensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Grid In Frequency", "grid_in_frequency", resolve_grid_frequency,
-                         SensorDeviceClass.FREQUENCY, UnitOfFrequency.HERTZ, 2, EntityCategory.DIAGNOSTIC)
-
-
-class BatteryChargeSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Battery Charge Current", "battery_charge_current",
-                         resolve_battery_charging_current, SensorDeviceClass.CURRENT, UnitOfElectricCurrent.AMPERE, 1)
-
-
-class BatteryDischargeSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Battery Discharge Current", "battery_discharge_current",
-                         resolve_battery_discharge_current, SensorDeviceClass.CURRENT, UnitOfElectricCurrent.AMPERE, 1)
-
-
-class BatteryChargePowerSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Battery Charge Power", "battery_charge_power",
-                         resolve_battery_charging_power, SensorDeviceClass.POWER, UnitOfPower.WATT)
-
-
-class BatteryDischargePowerSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Battery Discharge Power", "battery_discharge_power",
-                         resolve_battery_discharge_power, SensorDeviceClass.POWER, UnitOfPower.WATT)
-
-
-class InverterDCTemperatureSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Inverter DC Temperature", "inverter_dc_temperature",
-                         resolve_dc_module_temperature, SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, 0,
-                         EntityCategory.DIAGNOSTIC)
-
-
-class InverterInvTemperatureSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Inverter INV Temperature", "inverter_inv_temperature",
-                         resolve_inv_temperature, SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS, 0,
-                         EntityCategory.DIAGNOSTIC)
-
-
-class PVPowerTotalSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "PV Total Energy", "pv_total_energy",
-                         lambda data, _: data['device']['energyTotal'], SensorDeviceClass.ENERGY,
-                         UnitOfEnergy.KILO_WATT_HOUR, 3, None, SensorStateClass.TOTAL)
-
-
-class InverterStatusSensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        options = ['NORMAL', 'OFFLINE', 'FAULT', 'STANDBY', 'WARNING']
-        super().__init__(inverter_device, coordinator, "Status", "status",
-                         lambda data, _: options[data['device']['status']], SensorDeviceClass.ENUM, None,
-                         entity_category=EntityCategory.DIAGNOSTIC)
-
-
-class InverterOutputPrioritySensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Output Priority", "output_priority", resolve_output_priority,
-                         SensorDeviceClass.ENUM, None, entity_category=EntityCategory.DIAGNOSTIC)
-
-
-class InverterChargePrioritySensor(ValueResolvingSensor):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "Charge Priority", "charge_priority", resolve_charge_priority,
-                         SensorDeviceClass.ENUM, None, entity_category=EntityCategory.DIAGNOSTIC)
+__all__ = [
+    "CHARGE_PRIORITY_OPTIONS",
+    "INVERTER_STATUS_OPTIONS",
+    "OUTPUT_PRIORITY_OPTIONS",
+    "STATIC_SENSOR_DESCRIPTIONS",
+    "DessSensorEntityDescription",
+    "SensorBase",
+    "ValueResolvingSensor",
+    "create_init_sensors",
+]

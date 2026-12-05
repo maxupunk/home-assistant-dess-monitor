@@ -6,15 +6,41 @@
           "username": "Login",
           "password": "Password"
         }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate DESS Monitor",
+        "description": "Your DESS Monitor session expired or credentials are no longer valid. Sign in again to restore polling without affecting existing devices or entities.",
+        "data": {
+          "username": "Login",
+          "password": "Password"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure DESS Monitor credentials",
+        "description": "Update your DESS Monitor login credentials without affecting existing devices, options, or entities.",
+        "data": {
+          "username": "Login",
+          "password": "Password"
+        }
       }
     },
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
       "invalid_auth": "Invalid login or password",
+      "no_devices_selected": "Select at least one device",
       "unknown": "[%key:common::config_flow::error::unknown%]"
     },
     "abort": {
-      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
+      "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
+      "reauth_successful": "[%key:common::config_flow::abort::reauth_successful%]",
+      "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]"
+    }
+  },
+  "options": {
+    "error": {
+      "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
+      "invalid_auth": "Invalid login or password",
+      "unknown": "[%key:common::config_flow::error::unknown%]"
     }
   }
 }

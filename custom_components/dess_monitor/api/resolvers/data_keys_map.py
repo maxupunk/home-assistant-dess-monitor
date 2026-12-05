@@ -1,6 +1,15 @@
-from typing import Dict
+"""Mapping from logical sensor names to upstream DESS Monitor payload keys.
 
-SENSOR_KEYS_MAP: Dict[str, list[str]] = {
+NOTE: Upstream API typos (e.g. ``bt_vulk_charging_voltage``,
+``DC Module Termperature``, ``INV Module Termperature``) are preserved
+intentionally to maintain compatibility with real DESS Monitor payloads.
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+SENSOR_KEYS_MAP: Final[dict[str, list[str]]] = {
     "battery_charging_current": [
         "bt_eybond_read_29",
         "bt_battery_charging_current",
@@ -43,11 +52,11 @@ SENSOR_KEYS_MAP: Dict[str, list[str]] = {
         "Output priority",
     ],
     "output_priority_option": [
-        'bse_eybond_ctrl_49',
-        'Output priority',
-        'los_output_source_priority',
-        'bse_output_source_priority',
-        'Output source priority rating'
+        "bse_eybond_ctrl_49",
+        "Output priority",
+        "los_output_source_priority",
+        "bse_output_source_priority",
+        "Output source priority rating",
     ],
     "charge_priority": [
         "bt_charger_source_priority",
@@ -68,7 +77,6 @@ SENSOR_KEYS_MAP: Dict[str, list[str]] = {
         "gd_ac_input_frequency",
         "Grid frequency",
         "bt_grid_frequency",
-        "Grid Frequency",
         "bt_grid_AC_frequency",
         "AC Output Frequency",
     ],
@@ -125,5 +133,7 @@ SENSOR_KEYS_MAP: Dict[str, list[str]] = {
     "apparent_load_power": [
         "bt_ac_output_apparent_power",
         "AC Output Apparent Power",
-    ]
+    ],
 }
+
+__all__ = ["SENSOR_KEYS_MAP"]

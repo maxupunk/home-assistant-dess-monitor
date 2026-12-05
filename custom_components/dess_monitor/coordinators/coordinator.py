@@ -1,194 +1,145 @@
+"""Main polling coordinator for DESS Monitor cloud telemetry."""
+
+from __future__ import annotations
+
+import asyncio
 import logging
 from datetime import timedelta
+from typing import Any
 
-import async_timeout
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import (
-    DataUpdateCoordinator,
-)
 
-from custom_components.dess_monitor.api import *
-from custom_components.dess_monitor.api.helpers import *
+from ..api.helpers import (
+    get_inverter_output_priority,
+    resolve_output_priority_fallback,
+    resolve_param,
+)
+from ..const import (
+    DEFAULT_MAIN_SCAN_INTERVAL,
+    EXTRA_CTRL_VALUE_IDS,
+    MAIN_COORDINATOR_TIMEOUT,
+)
+from .base import BaseDessCoordinator, DessAuthSession, safe_call
 
 _LOGGER = logging.getLogger(__name__)
 
 
-async def safe_call(coro, default=None):
-    try:
-        return await coro
-    except Exception as e:
-        print(f"Error during {coro}: {e}")
-        return default
+class MainCoordinator(BaseDessCoordinator):
+    """Coordinator polling standard cloud API endpoints for all active devices."""
 
-
-class MainCoordinator(DataUpdateCoordinator):
-    devices = []
-    auth = None
-    auth_issued_at = None
-
-    def __init__(self, hass: HomeAssistant, config_entry):
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        config_entry: ConfigEntry,
+        session: DessAuthSession | None = None,
+    ) -> None:
         super().__init__(
             hass,
-            _LOGGER,
-            # Name of the data. For logging purposes.
+            config_entry,
             name="Main coordinator",
-            config_entry=config_entry,
-            # Polling interval. Will only be polled if there are subscribers.
-            update_interval=timedelta(seconds=60),
-            # Set always_update to `False` if the data returned from the
-            # api can be compared via `__eq__` to avoid duplicate updates
-            # being dispatched to listeners
-            always_update=False
-
+            update_interval=timedelta(seconds=DEFAULT_MAIN_SCAN_INTERVAL),
+            session=session,
         )
-        # self.my_api = my_api
-        # self._device: MyDevice | None = None
 
-    async def _async_setup(self):
-        """Set up the coordinator
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Fetch cloud telemetry and control metadata for all selected devices."""
+        return await self._async_execute_update(
+            MAIN_COORDINATOR_TIMEOUT,
+            self._async_fetch_all_devices,
+        )
 
-        This is the place to set up your coordinator,
-        or to load data, that only needs to be loaded once.
-
-        This method will be called automatically during
-        coordinator.async_config_entry_first_refresh.
-        """
-        await self.create_auth()
-
+    async def _async_fetch_all_devices(self) -> dict[str, Any]:
+        _LOGGER.debug("Updating main coordinator data")
         self.devices = await self.get_active_devices()
-        print('coordinator setup devices count: ', len(self.devices))
+        auth = await self.check_auth()
 
-        # token = self.auth['token']
-        # secret = self.auth['secret']
-        # query_device_ctrl_fields = [get_device_ctrl_fields(token, secret, device) for device in self.devices]
-        # query_device_ctrl_fields_results = await asyncio.gather(*query_device_ctrl_fields)
-        # for i, device_field_data in enumerate(query_device_ctrl_fields_results):
-        #     for k, field_data in device_field_data['field']:
-        #         async_add_entities(InverterDynamicSettingSelect())
-        # await self.async_refresh()
-        # await self._async_update_data()
+        token: str = auth["token"]
+        secret: str = auth["secret"]
 
-    async def create_auth(self):
-        username = self.config_entry.data["username"]
-        password_hash = self.config_entry.data["password_hash"]
-        auth = await auth_user(username, password_hash)
-        auth_issued_at = int(datetime.now().timestamp())
+        tasks = [
+            self._async_build_device_data(token, secret, device)
+            for device in self.devices
+        ]
+        device_data = await asyncio.gather(*tasks)
+        return dict(device_data)
 
-        self.auth = auth
-        self.auth_issued_at = auth_issued_at
+    async def _async_build_device_data(
+        self,
+        token: str,
+        secret: str,
+        device: dict[str, Any],
+    ) -> tuple[str, dict[str, Any]]:
+        pn = device["pn"]
+        client = self._session.client
 
-    async def check_auth(self):
-        now = int(datetime.now().timestamp())
-        # print(self.auth)
-        if self.auth_issued_at is None or (now - (self.auth_issued_at + (self.auth['expire'])) <= 3600):
-            await self.create_auth()
+        last_data, energy_flow, pars, raw_ctrl_fields = await asyncio.gather(
+            safe_call(
+                client.get_device_last_data(token, secret, device),
+                default={},
+                label=f"get_device_last_data:{pn}",
+            ),
+            safe_call(
+                client.get_device_energy_flow(token, secret, device),
+                default={},
+                label=f"get_device_energy_flow:{pn}",
+            ),
+            safe_call(
+                client.get_device_pars(token, secret, device),
+                default={},
+                label=f"get_device_pars:{pn}",
+            ),
+            safe_call(
+                client.get_device_ctrl_fields(token, secret, device),
+                default={"field": []},
+                label=f"get_device_ctrl_fields:{pn}",
+            ),
+        )
 
-    async def get_active_devices(self):
-        devices = await get_devices(self.auth['token'], self.auth['secret'])
-        active_devices = [device for device in devices if device['status'] != 1]
-        selected_devices = [device for device in active_devices if
-                            str(device['pn']) in self.config_entry.options["devices"] or str(device['uid']) in
-                            self.config_entry.options["devices"]] if (
-                "devices" in self.config_entry.options and len(
-            self.config_entry.options["devices"]) > 0) else active_devices
-        return selected_devices
+        ctrl_fields: dict[str, Any] = (
+            raw_ctrl_fields if isinstance(raw_ctrl_fields, dict) else {"field": []}
+        )
 
-    async def _async_update_data(self):
-        """Fetch data from API endpoint.
+        output_priority = await safe_call(
+            get_inverter_output_priority(
+                token,
+                secret,
+                ctrl_fields,
+                device,
+                session=self._session.http_session,
+            ),
+            default=None,
+            label=f"get_inverter_output_priority:{pn}",
+        )
+        if output_priority is None:
+            pars_dict = last_data.get("pars") if isinstance(last_data, dict) else None
+            output_priority = resolve_output_priority_fallback(pars_dict, ctrl_fields)
 
-        This is the place to pre-process the data to lookup tables
-        so entities can quickly look up their data.
-        """
-        try:
-            async with async_timeout.timeout(120):
-                print('coordinator update data devices')
+        ctrl_values: dict[str, str] = {}
+        for ctrl_id in EXTRA_CTRL_VALUE_IDS:
+            try:
+                if resolve_param(ctrl_fields, {"id": ctrl_id}, case_insensitive=True) is None:
+                    continue
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Failed to resolve ctrl_id %s for %s: %s", ctrl_id, pn, err)
+                continue
 
-                await self.check_auth()
-                self.devices = await self.get_active_devices()
+            ctrl_val = await safe_call(
+                client.get_device_ctrl_value(token, secret, device, ctrl_id),
+                default=None,
+                label=f"get_device_ctrl_value:{pn}:{ctrl_id}",
+            )
+            if isinstance(ctrl_val, dict) and ctrl_val.get("val") is not None:
+                ctrl_values[ctrl_id] = str(ctrl_val["val"])
 
-                token = self.auth['token']
-                secret = self.auth['secret']
-
-                async def build_device_data(device):
-                    pn = device['pn']
-                    last_data = await safe_call(get_device_last_data(token, secret, device), default={})
-                    energy_flow = await safe_call(get_device_energy_flow(token, secret, device), default={})
-                    pars = await safe_call(get_device_pars(token, secret, device), default={})
-                    ctrl_fields = await safe_call(get_device_ctrl_fields(token, secret, device), default={'field': []})
-                    if not isinstance(ctrl_fields, dict):
-                        ctrl_fields = {'field': []}
-                    output_priority = await safe_call(
-                        get_inverter_output_priority(token, secret, ctrl_fields, device),
-                        default=None
-                    )
-                    if output_priority is None:
-                        try:
-                            for group in (last_data or {}).get("pars", {}).values():
-                                if not isinstance(group, list):
-                                    continue
-                                for entry in group:
-                                    if not isinstance(entry, dict):
-                                        continue
-                                    if entry.get("par") != "Output priority" and entry.get("id") != "sy_eybond_read_49":
-                                        continue
-                                    raw = entry.get("val")
-                                    if raw is None:
-                                        continue
-                                    code = str(raw).upper()
-                                    output_priority = {
-                                        "UTI": "Utility",
-                                        "SOL": "Solar",
-                                        "SBU": "SBU",
-                                        "SUB": "SUB",
-                                        "SUF": "SUF",
-                                    }.get(code, code)
-                                    raise StopIteration
-                        except StopIteration:
-                            pass
-                        except Exception:
-                            output_priority = None
-
-                    # queryDeviceCtrlField returns available controls/options but not the current value.
-                    # For some diagnostic/config sensors we need queryDeviceCtrlValue.
-                    ctrl_values: dict[str, str] = {}
-                    for ctrl_id in (
-                            'bat_eybond_ctrl_75',
-                    ):
-                        try:
-                            if resolve_param(ctrl_fields, {"id": ctrl_id}, case_insensitive=True) is None:
-                                continue
-                        except Exception:
-                            continue
-
-                        ctrl_val = await safe_call(get_device_ctrl_value(token, secret, device, ctrl_id), default=None)
-                        if isinstance(ctrl_val, dict) and ctrl_val.get('val') is not None:
-                            ctrl_values[ctrl_id] = str(ctrl_val.get('val'))
-
-                    return pn, {
-                        'last_data': last_data,
-                        'energy_flow': energy_flow,
-                        'pars': pars,
-                        'device': device,
-                        'ctrl_fields': ctrl_fields.get('field', []) if isinstance(ctrl_fields, dict) else [],
-                        'device_extra': {
-                            'output_priority': output_priority,
-                            'ctrl_values': ctrl_values,
-                        }
-                    }
-
-                tasks = [build_device_data(device) for device in self.devices]
-
-                device_data = await asyncio.gather(*tasks)
-
-                data_map = {pn: data for pn, data in device_data}
-
-                return data_map
-                # return
-        except TimeoutError as err:
-            # Raising ConfigEntryAuthFailed will cancel future updates
-            # and start a config flow with SOURCE_REAUTH (async_step_reauth)
-            raise err
-        except AuthInvalidateError:
-            await self.create_auth()
-            # raise ConfigEntryAuthFailed from err
-        # except ApiError as err:
+        return pn, {
+            "last_data": last_data if last_data is not None else {},
+            "energy_flow": energy_flow if energy_flow is not None else {},
+            "pars": pars if pars is not None else {},
+            "device": device,
+            "ctrl_fields": ctrl_fields.get("field", []),
+            "device_extra": {
+                "output_priority": output_priority,
+                "ctrl_values": ctrl_values,
+            },
+        }

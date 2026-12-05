@@ -1,281 +1,235 @@
-import asyncio
-import hashlib
-import time
-import urllib
-from datetime import datetime
+"""Thin public facade for the DESS Monitor API package."""
 
-try:
-    import aiohttp
-    from aiohttp import ClientTimeout
-except ModuleNotFoundError:
-    aiohttp = None
-    ClientTimeout = None
+from __future__ import annotations
 
-DOMAIN_BASE_URL = 'web.dessmonitor.com'
+from collections.abc import Mapping
+from typing import Any
 
-DEFAULT_TIMEOUT = ClientTimeout(total=15, connect=10) if ClientTimeout is not None else None
+from custom_components.dess_monitor.api.client import (
+    DEFAULT_HEADERS as headers,
+    DEFAULT_TIMEOUT,
+    DOMAIN_BASE_URL,
+    DessApiClient,
+    extract_device_identity,
+    generate_params_signature,
+    generate_signature,
+)
+from custom_components.dess_monitor.api.exceptions import (
+    AuthInvalidateError,
+    DessApiError,
+    DessAuthError,
+    DessRequestError,
+)
 
-headers = {
-    'Host': DOMAIN_BASE_URL,
-    'Origin': DOMAIN_BASE_URL,
-    'Referer': 'https://www.dessmonitor.com/',
-    'DNT': '1',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
-}
-
-api_semaphore = asyncio.Semaphore(10)
+_default_client = DessApiClient()
 
 
-async def auth_user(username: str, password_hash: str):
-    if aiohttp is None or DEFAULT_TIMEOUT is None:
-        raise RuntimeError("aiohttp is required to use the DESS API client")
-    async with aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT) as session:
-        # print('auth_user', username)
-        params = {
-            'action': 'authSource',
-            'usr': username,
-            'source': '1',
-            'company-key': 'bnrl_frRFjEz8Mkn',
-        }
-        qs = urllib.parse.urlencode(params, doseq=False, safe='@')
-        salt = int(time.time())
-        sign = hashlib.sha1(f'{salt}{password_hash}&{qs}'.encode()).hexdigest()
-        payload = {
-            'sign': sign,
-            'salt': salt,
-            **params,
-        }
-        url = f'https://{DOMAIN_BASE_URL}/public/?{urllib.parse.urlencode(payload, doseq=False, safe="@")}'
-        response = (await (await session.get(url, headers=headers)).json())
-        if response['err'] != 0:
-            print(f'Error {response["err"]} while authenticating user: {response["desc"]}')
-            raise Exception(
-                f'ErrorAuthFailed'
-            )
-        data = response['dat']
-        return {
-            'token': data['token'],
-            'secret': data['secret'],
-            'expire': data['expire'],
-            'uid': data['uid'],
-            'usr': data['usr'],
-        }
+def _client_for(session: Any = None) -> DessApiClient:
+    return _default_client if session is None else DessApiClient(session=session)
 
 
-def generate_signature(salt, secret, token, params):
-    qs = urllib.parse.urlencode(params, doseq=False, safe='@')
-    return hashlib.sha1(f'{salt}{secret}{token}&{qs}'.encode()).hexdigest()
+async def auth_user(
+    username: str,
+    password_hash: str,
+    *,
+    session: Any = None,
+) -> dict[str, Any]:
+    """Authenticate user credentials against the DESS Monitor API."""
+    return await _client_for(session).auth_user(username, password_hash)
 
 
-def generate_params_signature(token, secret, params):
-    salt = int(time.time())
-    return {
-        'sign': generate_signature(salt, secret, token, params),
-        'salt': salt,
-        'token': token,
-        **params,
-    }
+async def create_auth_api_request(
+    token: str,
+    secret: str,
+    params: Mapping[str, Any],
+    raise_error: bool = True,
+    *,
+    session: Any = None,
+) -> Any:
+    """Send a signed request to the ``/public/`` DESS API endpoint."""
+    return await _client_for(session).create_auth_api_request(
+        token, secret, params, raise_error=raise_error
+    )
 
 
-async def create_auth_api_request(token, secret, params, raise_error=True):
-    if aiohttp is None or DEFAULT_TIMEOUT is None:
-        raise RuntimeError("aiohttp is required to use the DESS API client")
-    async with aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT) as session:
-        async with api_semaphore:
-            payload = generate_params_signature(token, secret, params)
-            # print(payload)
-            params_path = urllib.parse.urlencode(payload, doseq=False, safe="@")
-            url = f'https://{DOMAIN_BASE_URL}/public/?{params_path}'
-            json = (await (await session.get(url, headers=headers)).json())
-            if json['err'] == 0:
-                return json['dat']
-            else:
-                if raise_error:
-                    if json['err'] == 10:
-                        raise AuthInvalidateError
-                    raise Exception(
-                        f'Error {json["err"]} while creating auth api request: {json["desc"]}'
-                    )
-                else:
-                    return json
+async def create_auth_api_remote_request(
+    token: str,
+    secret: str,
+    params: Mapping[str, Any],
+    raise_error: bool = True,
+    *,
+    session: Any = None,
+) -> Any:
+    """Send a signed request to the ``/remote/`` DESS API endpoint."""
+    return await _client_for(session).create_auth_api_remote_request(
+        token, secret, params, raise_error=raise_error
+    )
 
 
-class AuthInvalidateError(Exception):
-    pass
+async def get_devices(
+    token: str,
+    secret: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    session: Any = None,
+) -> list[dict[str, Any]]:
+    """List devices registered to the authenticated account."""
+    return await _client_for(session).get_devices(token, secret, params)
 
 
-async def create_auth_api_remote_request(token, secret, params, raise_error=True):
-    if aiohttp is None or DEFAULT_TIMEOUT is None:
-        raise RuntimeError("aiohttp is required to use the DESS API client")
-    async with aiohttp.ClientSession(timeout=DEFAULT_TIMEOUT) as session:
-        async with api_semaphore:
-            payload = generate_params_signature(token, secret, params)
-            # print(payload)
-            params_path = urllib.parse.urlencode(payload, doseq=False, safe="@")
-            url = f'https://{DOMAIN_BASE_URL}/remote/?{params_path}'
-            json = (await (await session.get(url, headers=headers)).json())
-            if json['err'] == 0:
-                return json['dat']
-            else:
-                if raise_error:
-                    raise Exception(
-                        f'Error {json["err"]} while creating auth api request: {json["desc"]}'
-                    )
-                else:
-                    return json
+async def get_device_energy_flow(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    *,
+    session: Any = None,
+) -> Any:
+    """Query energy flow telemetry for a device."""
+    return await _client_for(session).get_device_energy_flow(
+        token, secret, device_identity
+    )
 
 
-async def get_devices(token, secret, params=None):
-    if params is None:
-        params = {}
-    payload = {
-        'action': 'webQueryDeviceEs',
-        'i18n': 'en_US',
-        'source': '1',
-        'page': '0',
-        'pagesize': '15',
-        # 'status': '0',
-        **params,
-    }
-    devices_response = await create_auth_api_request(token, secret, payload)
-
-    return devices_response['device']
+async def get_device_last_data(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    *,
+    session: Any = None,
+) -> Any:
+    """Query latest device telemetry snapshot."""
+    return await _client_for(session).get_device_last_data(
+        token, secret, device_identity
+    )
 
 
-def extract_device_identity(device):
-    return {
-        'devaddr': device['devaddr'],
-        'devcode': device['devcode'],
-        'pn': device['pn'],
-        'sn': device['sn'],
-    }
+async def get_device_pars(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    *,
+    session: Any = None,
+) -> Any:
+    """Query device parameters list."""
+    return await _client_for(session).get_device_pars(token, secret, device_identity)
 
 
-async def get_device_energy_flow(token, secret, device_identity):
-    payload = {
-        'action': 'webQueryDeviceEnergyFlowEs',
-        'i18n': 'en_US',
-        'source': '1',
-        **extract_device_identity(device_identity)
-    }
-    response = await create_auth_api_request(token, secret, payload)
-
-    return response
-
-
-async def get_device_last_data(token, secret, device_identity):
-    payload = {
-        'action': 'querySPDeviceLastData',
-        'i18n': 'en_US',
-        'source': '1',
-        **extract_device_identity(device_identity)
-    }
-    response = await create_auth_api_request(token, secret, payload)
-
-    return response
+async def get_device_ctrl_value(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    param_id: str,
+    *,
+    session: Any = None,
+) -> Any:
+    """Query a specific control field's current value."""
+    return await _client_for(session).get_device_ctrl_value(
+        token, secret, device_identity, param_id
+    )
 
 
-async def get_device_pars(token, secret, device_identity):
-    payload = {
-        'action': 'queryDeviceParsEs',
-        'i18n': 'en_US',
-        'source': '1',
-        **extract_device_identity(device_identity)
-    }
-    response = await create_auth_api_request(token, secret, payload)
-
-    return response
-
-
-async def get_device_ctrl_value(token: str, secret: str, device_identity, param_id: str):
-    payload = {
-        'action': 'queryDeviceCtrlValue',
-        'i18n': 'en_US',
-        'source': '1',
-        'id': param_id,
-        **extract_device_identity(device_identity),
-    }
-    start = int(datetime.now().timestamp() * 1000)
-    # print(payload)
-    response = await create_auth_api_request(token, secret, payload, False)
-    # print('get_device_ctrl_value time', int(datetime.now().timestamp() * 1000) - start)
-    return response
+async def get_device_ctrl_fields(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    *,
+    session: Any = None,
+) -> Any:
+    """Query available control fields and options for a device."""
+    return await _client_for(session).get_device_ctrl_fields(
+        token, secret, device_identity
+    )
 
 
-async def get_device_ctrl_fields(token: str, secret: str, device_identity):
-    payload = {
-        'action': 'queryDeviceCtrlField',
-        'i18n': 'en_US',
-        'source': '1',
-        **extract_device_identity(device_identity),
-    }
-    response = await create_auth_api_request(token, secret, payload)
-
-    return response
-
-
-async def get_device_fields(token: str, secret: str, device_identity):
-    payload = {
-        'action': 'queryDeviceFields',
-        'i18n': 'en_US',
-        'source': '1',
-        **extract_device_identity(device_identity),
-    }
-    response = await create_auth_api_request(token, secret, payload)
-
-    return response
+async def get_device_fields(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    *,
+    session: Any = None,
+) -> Any:
+    """Query available data fields for a device."""
+    return await _client_for(session).get_device_fields(token, secret, device_identity)
 
 
-async def get_device_historical_data(token: str, secret: str, device_identity):
-    payload = {
-        'action': 'queryDeviceDataOneDayPaging',
-        'i18n': 'en_US',
-        'source': '1',
-        'page': '0',
-        'pagesize': '15',
-        'date': '2025-03-07',
-        **extract_device_identity(device_identity),
-    }
-    response = await create_auth_api_request(token, secret, payload)
-
-    return response
-
-
-async def get_collectors(token, secret, params):
-    payload = {
-        'action': 'webQueryCollectorsEs',
-        'source': '1',
-        'devtype': '2304',
-        'page': '0',
-        'pagesize': '15',
-        **params,
-    }
-    response = await create_auth_api_request(token, secret, payload)
-
-    return response
+async def get_device_historical_data(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    date: str | None = None,
+    *,
+    session: Any = None,
+) -> Any:
+    """Query one-day paged historical data for ``date`` (YYYY-MM-DD)."""
+    return await _client_for(session).get_device_historical_data(
+        token, secret, device_identity, date=date
+    )
 
 
-async def set_ctrl_device_param(token: str, secret: str, device_identity, param_id: str, value: str):
-    payload = {
-        'action': 'ctrlDevice',
-        'i18n': 'en_US',
-        'source': '1',
-        'id': param_id,
-        'val': value,
-        **extract_device_identity(device_identity),
-    }
-    response = await create_auth_api_request(token, secret, payload)
-
-    return response
+async def get_collectors(
+    token: str,
+    secret: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    session: Any = None,
+) -> Any:
+    """Query collector devices for the account."""
+    return await _client_for(session).get_collectors(token, secret, params)
 
 
-async def send_device_direct_command(token: str, secret: str, device_identity, cmd: str):
-    payload = {
-        'action': 'sendCmdToDevice',
-        'source': '1',
-        'cmd': cmd,
-        **extract_device_identity(device_identity),
-    }
-    response = await create_auth_api_request(token, secret, payload)
+async def set_ctrl_device_param(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    param_id: str,
+    value: str,
+    *,
+    session: Any = None,
+) -> Any:
+    """Set a control parameter on a device."""
+    return await _client_for(session).set_ctrl_device_param(
+        token, secret, device_identity, param_id, value
+    )
 
-    return response
+
+async def send_device_direct_command(
+    token: str,
+    secret: str,
+    device_identity: Mapping[str, Any],
+    cmd: str,
+    *,
+    session: Any = None,
+) -> Any:
+    """Send a raw hex direct protocol command to a device."""
+    return await _client_for(session).send_device_direct_command(
+        token, secret, device_identity, cmd
+    )
+
+
+__all__ = [
+    "AuthInvalidateError",
+    "DEFAULT_TIMEOUT",
+    "DOMAIN_BASE_URL",
+    "DessApiClient",
+    "DessApiError",
+    "DessAuthError",
+    "DessRequestError",
+    "auth_user",
+    "create_auth_api_remote_request",
+    "create_auth_api_request",
+    "extract_device_identity",
+    "generate_params_signature",
+    "generate_signature",
+    "get_collectors",
+    "get_device_ctrl_fields",
+    "get_device_ctrl_value",
+    "get_device_energy_flow",
+    "get_device_fields",
+    "get_device_historical_data",
+    "get_device_last_data",
+    "get_device_pars",
+    "get_devices",
+    "headers",
+    "send_device_direct_command",
+    "set_ctrl_device_param",
+]

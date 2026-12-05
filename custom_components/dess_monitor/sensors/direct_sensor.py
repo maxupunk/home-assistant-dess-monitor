@@ -1,464 +1,531 @@
-from homeassistant.components.sensor import SensorEntity, SensorDeviceClass
-from homeassistant.const import UnitOfElectricPotential, UnitOfPower, UnitOfTemperature, EntityCategory, \
-    UnitOfElectricCurrent, UnitOfFrequency, UnitOfApparentPower
+"""Direct protocol (QPIGS/QPIGS2/QPIRI) sensors for DESS Monitor."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum
+import logging
+from typing import TYPE_CHECKING, Any
+
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfApparentPower,
+    UnitOfElectricCurrent,
+    UnitOfElectricPotential,
+    UnitOfFrequency,
+    UnitOfPower,
+    UnitOfTemperature,
+)
 from homeassistant.core import callback
-from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from custom_components.dess_monitor import DirectCoordinator
-from custom_components.dess_monitor.api.commands.direct_commands import ParallelMode, ChargerSourcePriority, \
-    OutputSourcePriority, ACInputVoltageRange, BatteryType
-from custom_components.dess_monitor.const import DOMAIN
-from custom_components.dess_monitor.hub import InverterDevice
+from ..api.commands.direct_commands import (
+    ACInputVoltageRange,
+    BatteryType,
+    ChargerSourcePriority,
+    OutputSourcePriority,
+    ParallelMode,
+)
+from ..entity import DessMonitorEntity
 
+if TYPE_CHECKING:
+    from ..coordinators.direct_coordinator import DirectCoordinator
+    from ..hub import InverterDevice
 
-class DirectSensorBase(CoordinatorEntity, SensorEntity):
-
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        """Initialize the sensor."""
-        super().__init__(coordinator)
-        self._inverter_device = inverter_device
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Information about this entity/device."""
-        return {
-            "identifiers": {(DOMAIN, self._inverter_device.inverter_id)},
-            # If desired, the name for the device could be different to the entity
-            "name": self._inverter_device.name,
-            "sw_version": self._inverter_device.firmware_version,
-            "model": self._inverter_device.device_data['pn'],
-            "serial_number": self._inverter_device.device_data['sn'],
-            "hw_version": self._inverter_device.device_data['devcode'],
-            "model_id": self._inverter_device.device_data['devaddr'],
-            "manufacturer": 'ESS'
-        }
-
-    @property
-    def available(self) -> bool:
-        """Return True if inverter_device and hub is available."""
-        return self._inverter_device.online and self._inverter_device.hub.online
-
-    @property
-    def data(self):
-        return self.coordinator.data[self._inverter_device.inverter_id]
+_LOGGER = logging.getLogger(__name__)
 
 
-class DirectTypedSensorBase(DirectSensorBase):
-    """Абстрактный базовый класс для сенсоров, получающих значение по ключу."""
+def _compute_direct_pv2_power(data: dict[str, Any]) -> float | None:
+    """Calculate PV2 power (W) from qpigs2 current and voltage."""
+    qpigs2 = data.get("qpigs2")
+    if not isinstance(qpigs2, dict):
+        return None
+    try:
+        return float(qpigs2["pv_current"]) * float(qpigs2["pv_voltage"])
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class DirectSensorEntityDescription(SensorEntityDescription):
+    """Describes a direct-protocol sensor entity."""
+
+    data_section: str = ""
+    data_key: str = ""
+    sensor_suffix: str = ""
+    name_suffix: str = ""
+    value_fn: Callable[[dict[str, Any]], Any] | None = None
+    enum_class: type[Enum] | None = None
+
+
+class DirectSensorBase(DessMonitorEntity, SensorEntity):
+    """Base sensor class for direct-protocol sensors."""
+
+
+class DirectSensor(DirectSensorBase):
+    """Data-driven sensor for direct protocol payloads (QPIGS/QPIGS2/QPIRI)."""
+
+    entity_description: DirectSensorEntityDescription
 
     def __init__(
-            self,
-            inverter_device: InverterDevice,
-            coordinator: DirectCoordinator,
-            data_section: str,
-            data_key: str,
-            sensor_suffix: str = "",
-            name_suffix: str = ""
-    ):
+        self,
+        inverter_device: InverterDevice,
+        coordinator: DirectCoordinator,
+        description: DirectSensorEntityDescription,
+    ) -> None:
+        """Initialize the direct sensor from its description."""
         super().__init__(inverter_device, coordinator)
-        self.data_section = data_section
-        self.data_key = data_key
+        self.entity_description = description
 
-        suffix = sensor_suffix or data_key
-        name_part = name_suffix or data_key.replace('_', ' ').title()
+        suffix = description.sensor_suffix or description.data_key
+        name_part = description.name_suffix or description.data_key.replace("_", " ").title()
 
         self._attr_unique_id = f"{self._inverter_device.inverter_id}_direct_{suffix}"
         self._attr_name = f"{self._inverter_device.name} Direct {name_part}"
 
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        section = self.data.get(self.data_section, {})
-        raw_value = section.get(self.data_key)
+        if description.enum_class is not None:
+            self._attr_device_class = SensorDeviceClass.ENUM
+            self._attr_options = [member.name for member in description.enum_class]
 
-        if raw_value is not None:
-            try:
-                self._attr_native_value = float(raw_value)
-            except (ValueError, TypeError):
-                self._attr_native_value = None
-        else:
-            self._attr_native_value = None
+        self._update_native_value()
 
-        self.async_write_ha_state()
+    def _extract_value(self, data: dict[str, Any]) -> Any:
+        """Extract and coerce sensor value from direct coordinator payload."""
+        desc = self.entity_description
+        if desc.value_fn is not None:
+            return desc.value_fn(data)
 
+        section = data.get(desc.data_section)
+        if not isinstance(section, dict):
+            return None
 
-class DirectWattSensorBase(DirectTypedSensorBase):
-    device_class = SensorDeviceClass.POWER
-    _attr_unit_of_measurement = UnitOfPower.WATT
-    _attr_native_unit_of_measurement = UnitOfPower.WATT
-    _attr_suggested_display_precision = 0
-    _sensor_option_display_precision = 0
+        raw_value = section.get(desc.data_key)
+        if raw_value is None:
+            return None
 
+        if desc.enum_class is not None:
+            enum_val = raw_value.name if isinstance(raw_value, Enum) else str(raw_value)
+            if self._attr_options is not None and enum_val not in self._attr_options:
+                self._attr_options = [*self._attr_options, enum_val]
+            return enum_val
 
-class DirectTemperatureSensorBase(DirectTypedSensorBase):
-    device_class = SensorDeviceClass.TEMPERATURE
-    _attr_unit_of_measurement = UnitOfTemperature.CELSIUS
-    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_suggested_display_precision = 0
-    _sensor_option_display_precision = 0
-
-
-class DirectVoltageSensorBase(DirectTypedSensorBase):
-    device_class = SensorDeviceClass.VOLTAGE
-    _attr_unit_of_measurement = UnitOfElectricPotential.VOLT
-    _attr_native_unit_of_measurement = UnitOfElectricPotential.VOLT
-    _attr_suggested_display_precision = 1
-    _sensor_option_display_precision = 1
-
-
-class DirectCurrentSensorBase(DirectTypedSensorBase):
-    """Базовый сенсор силы тока (A) для direct-протокола."""
-
-    device_class = SensorDeviceClass.CURRENT
-    _attr_unit_of_measurement = UnitOfElectricCurrent.AMPERE
-    _attr_native_unit_of_measurement = UnitOfElectricCurrent.AMPERE
-    _attr_suggested_display_precision = 0
-    _sensor_option_display_precision = 0
-
-
-class DirectApparentPowerSensorBase(DirectTypedSensorBase):
-    device_class = SensorDeviceClass.APPARENT_POWER
-    _attr_unit_of_measurement = UnitOfApparentPower.VOLT_AMPERE
-    _attr_native_unit_of_measurement = UnitOfApparentPower.VOLT_AMPERE
-    _attr_suggested_display_precision = 0
-    _sensor_option_display_precision = 0
-
-
-class DirectBatteryCapacitySensorBase(DirectTypedSensorBase):
-    _attr_unit_of_measurement = "Ah"
-    _attr_native_unit_of_measurement = "Ah"
-    _attr_suggested_display_precision = 0
-    _sensor_option_display_precision = 0
-
-
-class DirectFrequencySensorBase(DirectTypedSensorBase):
-    device_class = SensorDeviceClass.FREQUENCY
-    _attr_unit_of_measurement = UnitOfFrequency.HERTZ
-    _attr_native_unit_of_measurement = UnitOfFrequency.HERTZ
-    _attr_suggested_display_precision = 1
-    _sensor_option_display_precision = 1
-
-
-class DirectEnumSensorBase(DirectTypedSensorBase):
-    """Базовый класс для сенсоров с перечислимым значением (ENUM)."""
-
-    enum_class = None  # Подкласс обязан переопределить
-    device_class = SensorDeviceClass.ENUM
-    _attr_device_class = SensorDeviceClass.ENUM
-
-    @property
-    def options(self) -> list[str]:
-        return [e.name for e in self.enum_class] if self.enum_class else []
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        section = self.data.get(self.data_section, {})
-        raw_value = section.get(self.data_key)
-
-        if raw_value is not None:
-            try:
-                self._attr_native_value = raw_value
-            except ValueError:
-                self._attr_native_value = None
-        else:
-            self._attr_native_value = None
-
-        self.async_write_ha_state()
-
-
-class BatteryTypeSensor(DirectEnumSensorBase):
-    enum_class = BatteryType
-
-
-class ACInputVoltageRangeSensor(DirectEnumSensorBase):
-    enum_class = ACInputVoltageRange
-
-
-class OutputSourcePrioritySensor(DirectEnumSensorBase):
-    enum_class = OutputSourcePriority
-
-
-class ChargerSourcePrioritySensor(DirectEnumSensorBase):
-    enum_class = ChargerSourcePriority
-
-
-class ParallelModeSensor(DirectEnumSensorBase):
-    enum_class = ParallelMode
-
-
-class DirectPVPowerSensor(DirectWattSensorBase):
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section="qpigs",
-            data_key="pv_charging_power",
-            sensor_suffix="pv_power",
-            name_suffix="PV Power"
-        )
-
-
-class DirectPV2PowerSensor(DirectWattSensorBase):  # можно и от DirectSensorBase, если не нужен unit/class
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section="unused",  # не используется, можно передать любой
-            data_key="unused",
-            sensor_suffix="pv2_power",
-            name_suffix="PV2 Power"
-        )
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
         try:
-            qpigs2 = self.data["qpigs2"]
-            self._attr_native_value = float(qpigs2["pv_current"]) * float(qpigs2["pv_voltage"])
-        except (KeyError, ValueError, TypeError):
+            return float(raw_value)
+        except (ValueError, TypeError):
+            return None
+
+    def _update_native_value(self) -> None:
+        """Update native_value safely from current coordinator data."""
+        data = self.data
+        if data is None:
+            return
+        try:
+            self._attr_native_value = self._extract_value(data)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug(
+                "Error resolving direct sensor %s: %s",
+                self._attr_unique_id,
+                err,
+            )
             self._attr_native_value = None
 
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from the direct coordinator."""
+        self._update_native_value()
         self.async_write_ha_state()
 
 
-class DirectPVVoltageSensor(DirectVoltageSensorBase):
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section="qpigs",
-            data_key="pv_input_voltage",
-            sensor_suffix="pv_voltage",
-            name_suffix="PV Voltage"
-        )
+def _qpiri_voltage(
+    data_key: str,
+    name_suffix: str,
+    entity_category: EntityCategory | None = None,
+) -> DirectSensorEntityDescription:
+    return DirectSensorEntityDescription(
+        key=f"qpiri_{data_key}",
+        data_section="qpiri",
+        data_key=data_key,
+        name_suffix=name_suffix,
+        device_class=SensorDeviceClass.VOLTAGE,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+        entity_category=entity_category,
+    )
 
 
-class DirectPV2VoltageSensor(DirectVoltageSensorBase):
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section="qpigs2",
-            data_key="pv_voltage",
-            sensor_suffix="pv2_voltage",
-            name_suffix="PV2 Voltage"
-        )
+def _qpiri_current(
+    data_key: str,
+    name_suffix: str,
+    entity_category: EntityCategory | None = None,
+) -> DirectSensorEntityDescription:
+    return DirectSensorEntityDescription(
+        key=f"qpiri_{data_key}",
+        data_section="qpiri",
+        data_key=data_key,
+        name_suffix=name_suffix,
+        device_class=SensorDeviceClass.CURRENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=0,
+        entity_category=entity_category,
+    )
 
 
-class DirectPV2CurrentSensor(DirectCurrentSensorBase):
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section="qpigs2",
-            data_key="pv_current",
-            sensor_suffix="pv2_current",
-            name_suffix="PV2 Current"
-        )
+def _qpiri_enum(
+    data_key: str,
+    name_suffix: str,
+    enum_class: type[Enum],
+    entity_category: EntityCategory | None = None,
+) -> DirectSensorEntityDescription:
+    return DirectSensorEntityDescription(
+        key=f"qpiri_{data_key}",
+        data_section="qpiri",
+        data_key=data_key,
+        name_suffix=name_suffix,
+        device_class=SensorDeviceClass.ENUM,
+        enum_class=enum_class,
+        entity_category=entity_category,
+    )
 
 
-class DirectBatteryVoltageSensor(DirectVoltageSensorBase):
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section="qpigs",
-            data_key="battery_voltage",
-            sensor_suffix="battery",
-            name_suffix="Battery Voltage"
-        )
+def _qpiri_diagnostic(
+    data_key: str,
+    name_suffix: str,
+) -> DirectSensorEntityDescription:
+    return DirectSensorEntityDescription(
+        key=f"qpiri_{data_key}",
+        data_section="qpiri",
+        data_key=data_key,
+        name_suffix=name_suffix,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    )
 
 
-class DirectInverterOutputPowerSensor(DirectWattSensorBase):
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section="qpigs",
-            data_key="output_active_power",
-            sensor_suffix="inverter_out_power",
-            name_suffix="Inverter Out Power"
-        )
+DIRECT_SENSOR_DESCRIPTIONS: tuple[DirectSensorEntityDescription, ...] = (
+    DirectSensorEntityDescription(
+        key="pv_power",
+        data_section="qpigs",
+        data_key="pv_charging_power",
+        sensor_suffix="pv_power",
+        name_suffix="PV Power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="pv2_power",
+        sensor_suffix="pv2_power",
+        name_suffix="PV2 Power",
+        value_fn=_compute_direct_pv2_power,
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="pv_voltage",
+        data_section="qpigs",
+        data_key="pv_input_voltage",
+        sensor_suffix="pv_voltage",
+        name_suffix="PV Voltage",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+    ),
+    DirectSensorEntityDescription(
+        key="pv2_voltage",
+        data_section="qpigs2",
+        data_key="pv_voltage",
+        sensor_suffix="pv2_voltage",
+        name_suffix="PV2 Voltage",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+    ),
+    DirectSensorEntityDescription(
+        key="pv_input_current",
+        data_section="qpigs",
+        data_key="pv_input_current",
+        sensor_suffix="pv_input_current",
+        name_suffix="PV Input Current",
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="pv2_current",
+        data_section="qpigs2",
+        data_key="pv_current",
+        sensor_suffix="pv2_current",
+        name_suffix="PV2 Current",
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="battery",
+        data_section="qpigs",
+        data_key="battery_voltage",
+        sensor_suffix="battery",
+        name_suffix="Battery Voltage",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+    ),
+    DirectSensorEntityDescription(
+        key="battery_charging_current",
+        data_section="qpigs",
+        data_key="battery_charging_current",
+        sensor_suffix="battery_charging_current",
+        name_suffix="Battery Charging Current",
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="battery_discharge_current",
+        data_section="qpigs",
+        data_key="battery_discharge_current",
+        sensor_suffix="battery_discharge_current",
+        name_suffix="Battery Discharge Current",
+        device_class=SensorDeviceClass.CURRENT,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="battery_capacity",
+        data_section="qpigs",
+        data_key="battery_capacity",
+        sensor_suffix="battery_capacity",
+        name_suffix="Battery Capacity",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="inverter_out_power",
+        data_section="qpigs",
+        data_key="output_active_power",
+        sensor_suffix="inverter_out_power",
+        name_suffix="Inverter Out Power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="inverter_temperature",
+        data_section="qpigs",
+        data_key="inverter_heat_sink_temperature",
+        sensor_suffix="inverter_temperature",
+        name_suffix="Inverter Temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="grid_voltage",
+        data_section="qpigs",
+        data_key="grid_voltage",
+        sensor_suffix="grid_voltage",
+        name_suffix="Grid Voltage",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+    ),
+    DirectSensorEntityDescription(
+        key="grid_freq",
+        data_section="qpigs",
+        data_key="grid_frequency",
+        sensor_suffix="grid_freq",
+        name_suffix="Grid Frequency",
+        device_class=SensorDeviceClass.FREQUENCY,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfFrequency.HERTZ,
+        suggested_display_precision=1,
+    ),
+    DirectSensorEntityDescription(
+        key="ac_output_voltage",
+        data_section="qpigs",
+        data_key="ac_output_voltage",
+        sensor_suffix="ac_output_voltage",
+        name_suffix="AC Output Voltage",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+    ),
+    DirectSensorEntityDescription(
+        key="ac_output_freq",
+        data_section="qpigs",
+        data_key="ac_output_frequency",
+        sensor_suffix="ac_output_freq",
+        name_suffix="AC Output Frequency",
+        device_class=SensorDeviceClass.FREQUENCY,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfFrequency.HERTZ,
+        suggested_display_precision=1,
+    ),
+    # Preserve W / POWER for backward compatibility with existing HA history
+    DirectSensorEntityDescription(
+        key="output_apparent_power",
+        data_section="qpigs",
+        data_key="output_apparent_power",
+        sensor_suffix="output_apparent_power",
+        name_suffix="Apparent Power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="load_percent",
+        data_section="qpigs",
+        data_key="load_percent",
+        sensor_suffix="load_percent",
+        name_suffix="Load Percent",
+        device_class=SensorDeviceClass.POWER_FACTOR,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        suggested_display_precision=0,
+    ),
+    DirectSensorEntityDescription(
+        key="bus_voltage",
+        data_section="qpigs",
+        data_key="bus_voltage",
+        sensor_suffix="bus_voltage",
+        name_suffix="Bus Voltage",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+    ),
+    DirectSensorEntityDescription(
+        key="scc_batt_voltage",
+        data_section="qpigs",
+        data_key="scc_battery_voltage",
+        sensor_suffix="scc_batt_voltage",
+        name_suffix="SCC Battery Voltage",
+        device_class=SensorDeviceClass.VOLTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfElectricPotential.VOLT,
+        suggested_display_precision=1,
+    ),
+)
 
 
-class DirectInverterTemperatureSensor(DirectTemperatureSensorBase):
-    def __init__(self, inverter_device: InverterDevice, coordinator: DirectCoordinator):
-        super().__init__(
-            inverter_device,
-            coordinator,
-            data_section="qpigs",
-            data_key="inverter_heat_sink_temperature",
-            sensor_suffix="inverter_temperature",
-            name_suffix="Inverter Temperature"
-        )
+QPIRI_SENSOR_DESCRIPTIONS: tuple[DirectSensorEntityDescription, ...] = (
+    _qpiri_voltage("rated_grid_voltage", "Rated Grid Voltage", EntityCategory.DIAGNOSTIC),
+    _qpiri_current("rated_input_current", "Rated Input Current", EntityCategory.DIAGNOSTIC),
+    _qpiri_voltage("rated_ac_output_voltage", "Rated AC Output Voltage", EntityCategory.DIAGNOSTIC),
+    DirectSensorEntityDescription(
+        key="qpiri_rated_output_frequency",
+        data_section="qpiri",
+        data_key="rated_output_frequency",
+        name_suffix="Rated Output Frequency",
+        device_class=SensorDeviceClass.FREQUENCY,
+        native_unit_of_measurement=UnitOfFrequency.HERTZ,
+        suggested_display_precision=1,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    _qpiri_current("rated_output_current", "Rated Output Current", EntityCategory.DIAGNOSTIC),
+    DirectSensorEntityDescription(
+        key="qpiri_rated_output_apparent_power",
+        data_section="qpiri",
+        data_key="rated_output_apparent_power",
+        name_suffix="Rated Output Apparent Power",
+        device_class=SensorDeviceClass.APPARENT_POWER,
+        native_unit_of_measurement=UnitOfApparentPower.VOLT_AMPERE,
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    DirectSensorEntityDescription(
+        key="qpiri_rated_output_active_power",
+        data_section="qpiri",
+        data_key="rated_output_active_power",
+        name_suffix="Rated Output Active Power",
+        device_class=SensorDeviceClass.POWER,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    _qpiri_voltage("rated_battery_voltage", "Rated Battery Voltage", EntityCategory.DIAGNOSTIC),
+    _qpiri_voltage("low_battery_to_ac_bypass_voltage", "Low Battery to AC Bypass Voltage"),
+    _qpiri_voltage("shut_down_battery_voltage", "Shut Down Battery Voltage"),
+    _qpiri_voltage("bulk_charging_voltage", "Bulk Charging Voltage"),
+    _qpiri_voltage("float_charging_voltage", "Float Charging Voltage"),
+    _qpiri_enum("battery_type", "Battery Type", BatteryType, EntityCategory.DIAGNOSTIC),
+    _qpiri_current("max_utility_charging_current", "Max Utility Charging Current"),
+    _qpiri_current("max_charging_current", "Max Charging Current"),
+    _qpiri_enum("ac_input_voltage_range", "AC Input Voltage Range", ACInputVoltageRange),
+    _qpiri_enum("output_source_priority", "Output Source Priority", OutputSourcePriority),
+    _qpiri_enum("charger_source_priority", "Charger Source Priority", ChargerSourcePriority),
+    _qpiri_diagnostic("parallel_max_number", "Parallel Max Number"),
+    _qpiri_diagnostic("reserved_uu", "Reserved UU"),
+    _qpiri_diagnostic("reserved_v", "Reserved V"),
+    _qpiri_enum("parallel_mode", "Parallel Mode", ParallelMode, EntityCategory.DIAGNOSTIC),
+    _qpiri_voltage("high_battery_voltage_to_battery_mode", "High Battery Voltage to Battery Mode"),
+    _qpiri_diagnostic("solar_work_condition_in_parallel", "Solar Work Condition In Parallel"),
+    _qpiri_diagnostic("solar_max_charging_power_auto_adjust", "Solar Max Charging Power Auto Adjust"),
+    DirectSensorEntityDescription(
+        key="qpiri_rated_battery_capacity",
+        data_section="qpiri",
+        data_key="rated_battery_capacity",
+        name_suffix="Rated Battery Capacity",
+        native_unit_of_measurement="Ah",
+        suggested_display_precision=0,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    _qpiri_diagnostic("reserved_b", "Reserved B"),
+    _qpiri_diagnostic("reserved_ccc", "Reserved CCC"),
+)
 
 
-class DirectGridVoltageSensor(DirectVoltageSensorBase):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "grid_voltage", "grid_voltage", "Grid Voltage")
+def create_direct_sensors(
+    inverter_device: InverterDevice,
+    coordinator: DirectCoordinator,
+) -> list[DirectSensor]:
+    """Create all QPIGS/QPIGS2 direct-protocol sensors for an inverter."""
+    return [
+        DirectSensor(inverter_device, coordinator, description)
+        for description in DIRECT_SENSOR_DESCRIPTIONS
+    ]
 
 
-class DirectGridFrequencySensor(DirectTypedSensorBase):
-    device_class = SensorDeviceClass.FREQUENCY
-    _attr_unit_of_measurement = "Hz"
-    _attr_native_unit_of_measurement = "Hz"
-    _attr_suggested_display_precision = 1
-    _sensor_option_display_precision = 1
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "grid_frequency", "grid_freq", "Grid Frequency")
-
-
-class DirectACOutputVoltageSensor(DirectVoltageSensorBase):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "ac_output_voltage", "ac_output_voltage",
-                         "AC Output Voltage")
+def generate_qpiri_sensors(
+    inverter_device: InverterDevice,
+    coordinator: DirectCoordinator,
+) -> list[DirectSensor]:
+    """Create all QPIRI configuration/rating direct sensors for an inverter."""
+    return [
+        DirectSensor(inverter_device, coordinator, description)
+        for description in QPIRI_SENSOR_DESCRIPTIONS
+    ]
 
 
-class DirectACOutputFrequencySensor(DirectTypedSensorBase):
-    device_class = SensorDeviceClass.FREQUENCY
-    _attr_unit_of_measurement = "Hz"
-    _attr_native_unit_of_measurement = "Hz"
-    _attr_suggested_display_precision = 1
-    _sensor_option_display_precision = 1
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "ac_output_frequency", "ac_output_freq",
-                         "AC Output Frequency")
-
-
-class DirectOutputApparentPowerSensor(DirectWattSensorBase):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "output_apparent_power", "output_apparent_power",
-                         "Apparent Power")
-
-
-class DirectLoadPercentSensor(DirectTypedSensorBase):
-    device_class = SensorDeviceClass.POWER_FACTOR
-    _attr_unit_of_measurement = "%"
-    _attr_native_unit_of_measurement = "%"
-    _attr_suggested_display_precision = 0
-    _sensor_option_display_precision = 0
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "load_percent", "load_percent", "Load Percent")
-
-
-class DirectBusVoltageSensor(DirectVoltageSensorBase):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "bus_voltage", "bus_voltage", "Bus Voltage")
-
-
-class DirectBatteryChargingCurrentSensor(DirectCurrentSensorBase):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "battery_charging_current", "battery_charging_current",
-                         "Battery Charging Current")
-
-
-class DirectBatteryDischargeCurrentSensor(DirectCurrentSensorBase):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "battery_discharge_current",
-                         "battery_discharge_current", "Battery Discharge Current")
-
-
-class DirectBatteryCapacitySensor(DirectTypedSensorBase):
-    _attr_unit_of_measurement = "%"
-    _attr_native_unit_of_measurement = "%"
-    _attr_suggested_display_precision = 0
-    _sensor_option_display_precision = 0
-
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "battery_capacity", "battery_capacity",
-                         "Battery Capacity")
-
-
-class DirectPVInputCurrentSensor(DirectCurrentSensorBase):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "pv_input_current", "pv_input_current",
-                         "PV Input Current")
-
-
-class DirectSCCBatteryVoltageSensor(DirectVoltageSensorBase):
-    def __init__(self, inverter_device, coordinator):
-        super().__init__(inverter_device, coordinator, "qpigs", "scc_battery_voltage", "scc_batt_voltage",
-                         "SCC Battery Voltage")
-
-
-class DirectDiagnosticSensorBase(DirectTypedSensorBase):
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-
-
-QPIRI_SENSOR_MAPPING = {
-    "rated_grid_voltage": (DirectVoltageSensorBase, "Rated Grid Voltage", EntityCategory.DIAGNOSTIC),
-    "rated_input_current": (DirectCurrentSensorBase, "Rated Input Current", EntityCategory.DIAGNOSTIC),
-    "rated_ac_output_voltage": (DirectVoltageSensorBase, "Rated AC Output Voltage", EntityCategory.DIAGNOSTIC),
-    "rated_output_frequency": (DirectFrequencySensorBase, "Rated Output Frequency", EntityCategory.DIAGNOSTIC),
-    "rated_output_current": (DirectCurrentSensorBase, "Rated Output Current", EntityCategory.DIAGNOSTIC),
-    "rated_output_apparent_power": (DirectApparentPowerSensorBase, "Rated Output Apparent Power", EntityCategory.DIAGNOSTIC),
-    "rated_output_active_power": (DirectWattSensorBase, "Rated Output Active Power", EntityCategory.DIAGNOSTIC),
-    "rated_battery_voltage": (DirectVoltageSensorBase, "Rated Battery Voltage", EntityCategory.DIAGNOSTIC),
-    "low_battery_to_ac_bypass_voltage": (DirectVoltageSensorBase, "Low Battery to AC Bypass Voltage", None),
-    "shut_down_battery_voltage": (DirectVoltageSensorBase, "Shut Down Battery Voltage", None),
-    "bulk_charging_voltage": (DirectVoltageSensorBase, "Bulk Charging Voltage", None),
-    "float_charging_voltage": (DirectVoltageSensorBase, "Float Charging Voltage", None),
-    "battery_type": (BatteryTypeSensor, "Battery Type", EntityCategory.DIAGNOSTIC),
-    "max_utility_charging_current": (DirectCurrentSensorBase, "Max Utility Charging Current", None),
-    "max_charging_current": (DirectCurrentSensorBase, "Max Charging Current", None),
-    "ac_input_voltage_range": (ACInputVoltageRangeSensor, "AC Input Voltage Range", None),
-    "output_source_priority": (OutputSourcePrioritySensor, "Output Source Priority", None),
-    "charger_source_priority": (ChargerSourcePrioritySensor, "Charger Source Priority", None),
-    "parallel_max_number": (DirectDiagnosticSensorBase, "Parallel Max Number", EntityCategory.DIAGNOSTIC),
-    "reserved_uu": (DirectDiagnosticSensorBase, "Reserved UU", EntityCategory.DIAGNOSTIC),
-    "reserved_v": (DirectDiagnosticSensorBase, "Reserved V", EntityCategory.DIAGNOSTIC),
-    "parallel_mode": (ParallelModeSensor, "Parallel Mode", EntityCategory.DIAGNOSTIC),
-    "high_battery_voltage_to_battery_mode": (DirectVoltageSensorBase, "High Battery Voltage to Battery Mode", None),
-    "solar_work_condition_in_parallel": (DirectDiagnosticSensorBase, "Solar Work Condition In Parallel", EntityCategory.DIAGNOSTIC),
-    "solar_max_charging_power_auto_adjust": (DirectDiagnosticSensorBase, "Solar Max Charging Power Auto Adjust", EntityCategory.DIAGNOSTIC),
-    "rated_battery_capacity": (DirectBatteryCapacitySensorBase, "Rated Battery Capacity", EntityCategory.DIAGNOSTIC),
-    "reserved_b": (DirectDiagnosticSensorBase, "Reserved B", EntityCategory.DIAGNOSTIC),
-    "reserved_ccc": (DirectDiagnosticSensorBase, "Reserved CCC", EntityCategory.DIAGNOSTIC),
-}
-
-
-def generate_qpiri_sensors(inverter_device, coordinator):
-    sensors = []
-
-    for data_key, (sensor_class, name_suffix, entity_category) in QPIRI_SENSOR_MAPPING.items():
-        sensor = sensor_class(
-            inverter_device=inverter_device,
-            coordinator=coordinator,
-            data_section="qpiri",
-            data_key=data_key,
-            name_suffix=name_suffix,
-        )
-
-        if entity_category is not None:
-            sensor._attr_entity_category = entity_category
-
-        sensors.append(sensor)
-
-    return sensors
-
-
-DIRECT_SENSORS = [
-    DirectPVPowerSensor,
-    DirectPV2PowerSensor,
-    DirectPVVoltageSensor,
-    DirectPV2VoltageSensor,
-    DirectPVInputCurrentSensor,
-    DirectPV2CurrentSensor,
-    DirectBatteryVoltageSensor,
-    DirectBatteryChargingCurrentSensor,
-    DirectBatteryDischargeCurrentSensor,
-    DirectBatteryCapacitySensor,
-    DirectInverterOutputPowerSensor,
-    DirectInverterTemperatureSensor,
-    DirectGridVoltageSensor,
-    DirectGridFrequencySensor,
-    DirectACOutputVoltageSensor,
-    DirectACOutputFrequencySensor,
-    DirectOutputApparentPowerSensor,
-    DirectLoadPercentSensor,
-    DirectBusVoltageSensor,
-    DirectSCCBatteryVoltageSensor,
+__all__ = [
+    "DIRECT_SENSOR_DESCRIPTIONS",
+    "QPIRI_SENSOR_DESCRIPTIONS",
+    "DirectSensor",
+    "DirectSensorBase",
+    "DirectSensorEntityDescription",
+    "create_direct_sensors",
+    "generate_qpiri_sensors",
 ]
