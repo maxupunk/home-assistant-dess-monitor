@@ -562,11 +562,20 @@ class TestEntitiesWithHAStubs(unittest.TestCase):
 
     def test_build_device_info_and_base_entity_guards(self) -> None:
         hub, device, coord, _ = self._make_device(data=None)
+        device.device_data["devcode"] = 2376
+        device.device_data["devaddr"] = 1
         ent = self.entity_mod.DessMonitorEntity(device, coord)
 
         self.assertEqual(ent.device_info["identifiers"], {("dess_monitor", "PN123")})
         self.assertEqual(ent.device_info["manufacturer"], "ESS")
         self.assertEqual(ent.device_info["serial_number"], "SN12345")
+        self.assertEqual(ent.device_info["hw_version"], "2376")
+        self.assertIsInstance(ent.device_info["hw_version"], str)
+        self.assertEqual(ent.device_info["model_id"], "1")
+        self.assertIsInstance(ent.device_info["model_id"], str)
+        for field in ("name", "sw_version", "model", "serial_number", "hw_version", "model_id", "manufacturer"):
+            val = ent.device_info.get(field)
+            self.assertTrue(val is None or isinstance(val, str), f"{field} must be str | None, got {type(val)}")
         self.assertIsNone(ent.data)
         self.assertFalse(ent.available)
 

@@ -18,17 +18,25 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
+def _as_optional_str(value: Any) -> str | None:
+    """Convert a device registry metadata field to str | None for HA 2026+."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def build_device_info(inverter_device: InverterDevice) -> DeviceInfo:
     """Build Home Assistant DeviceInfo for an InverterDevice."""
     device_data = inverter_device.device_data or {}
     return DeviceInfo(
-        identifiers={(DOMAIN, inverter_device.inverter_id)},
-        name=inverter_device.name,
-        sw_version=inverter_device.firmware_version,
-        model=device_data.get("pn"),
-        serial_number=device_data.get("sn"),
-        hw_version=device_data.get("devcode"),
-        model_id=device_data.get("devaddr"),
+        identifiers={(DOMAIN, str(inverter_device.inverter_id))},
+        name=_as_optional_str(inverter_device.name),
+        sw_version=_as_optional_str(inverter_device.firmware_version),
+        model=_as_optional_str(device_data.get("pn")),
+        serial_number=_as_optional_str(device_data.get("sn")),
+        hw_version=_as_optional_str(device_data.get("devcode")),
+        model_id=_as_optional_str(device_data.get("devaddr")),
         manufacturer="ESS",
     )
 

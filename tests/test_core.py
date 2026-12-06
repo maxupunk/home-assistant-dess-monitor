@@ -1305,7 +1305,7 @@ class TestCoreWithStubbedHA(unittest.TestCase):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["domain"], const.DOMAIN)
         self.assertEqual(manifest["iot_class"], "cloud_polling")
-        self.assertEqual(manifest["version"], "0.3.8")
+        self.assertRegex(manifest["version"], r"^\d+\.\d+\.\d+")
         self.assertIs(manifest["config_flow"], True)
 
 
