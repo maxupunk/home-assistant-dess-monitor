@@ -10,6 +10,7 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .api.helpers import resolve_ctrl_field_id
 from .api.output_priority import derive_output_priority_options
 from .api.resolvers.data_resolvers import resolve_output_priority
 from .const import CONF_DYNAMIC_SETTINGS, DEFAULT_MAIN_SCAN_INTERVAL
@@ -25,6 +26,20 @@ _LOGGER = logging.getLogger(__name__)
 
 SCAN_INTERVAL = timedelta(seconds=DEFAULT_MAIN_SCAN_INTERVAL)
 PARALLEL_UPDATES = 1
+
+
+def _is_output_priority_field(
+    field_data: dict[str, Any],
+    output_priority_field_id: str | None,
+) -> bool:
+    """Return True if ctrl_field is already exposed via InverterOutputPrioritySelect."""
+    field_id = str(field_data.get("id", "")).strip().lower()
+    if output_priority_field_id and field_id == output_priority_field_id.lower():
+        return True
+    if field_id == "bse_eybond_ctrl_49":
+        return True
+    field_name = str(field_data.get("name", "")).strip().lower()
+    return "output priority" in field_name or "output source priority" in field_name
 
 
 async def async_setup_entry(
@@ -57,10 +72,15 @@ async def async_setup_entry(
                 "Setting up dynamic select settings for %s",
                 item.inverter_id,
             )
+            output_priority_field_id = resolve_ctrl_field_id(
+                fields, "output_priority_option"
+            )
             new_entities.extend(
                 InverterDynamicSettingSelect(item, coordinator, field_data)
                 for field_data in fields
-                if isinstance(field_data, dict) and "item" in field_data
+                if isinstance(field_data, dict)
+                and "item" in field_data
+                and not _is_output_priority_field(field_data, output_priority_field_id)
             )
 
     if new_entities:
@@ -165,7 +185,6 @@ class InverterDynamicSettingSelect(DynamicSettingEntityBase, SelectEntity):
     ) -> None:
         """Initialize the dynamic setting select entity."""
         super().__init__(inverter_device, coordinator, field_data)
-        self._disabled_param = False
         has_unit = "unit" in field_data
         items = field_data.get("item") or []
         self._attr_options = [
@@ -174,8 +193,28 @@ class InverterDynamicSettingSelect(DynamicSettingEntityBase, SelectEntity):
         ]
         self._attr_options_keys: list[str] = [str(entry["key"]) for entry in items]
 
+    def _match_option(self, raw_value: Any) -> str | None:
+        """Match an API value against option labels or option keys."""
+        if raw_value is None:
+            return None
+        has_unit = "unit" in self._field_data
+        formatted_val = _format_dynamic_select_value(raw_value, has_unit).strip().lower()
+        lowered_options = [opt.strip().lower() for opt in self._attr_options]
+        if formatted_val in lowered_options:
+            return self._attr_options[lowered_options.index(formatted_val)]
+
+        raw_key = str(raw_value).strip().lower()
+        lowered_keys = [key.strip().lower() for key in self._attr_options_keys]
+        if raw_key in lowered_keys:
+            return self._attr_options[lowered_keys.index(raw_key)]
+        return None
+
     async def async_update(self, force: bool = False) -> None:
-        """Refresh the active option from the API respecting cache TTL."""
+        """Refresh the active option from the API respecting cache TTL.
+
+        Write-only or unreadable fields remain available with current_option=None
+        so they can still be controlled from Home Assistant.
+        """
         now = self._now()
         if self._is_cache_valid(now, force=force):
             return
@@ -185,25 +224,12 @@ class InverterDynamicSettingSelect(DynamicSettingEntityBase, SelectEntity):
             return
 
         if response.get("err", 0) == 0:
-            has_unit = "unit" in self._field_data
-            formatted_val = _format_dynamic_select_value(response.get("val"), has_unit)
-            lowered_options = [opt.lower() for opt in self._attr_options]
-            try:
-                index = lowered_options.index(formatted_val.lower())
-                self._attr_current_option = self._attr_options[index]
-                self._last_updated = now
-                self.async_write_ha_state()
-            except ValueError:
-                if self._last_updated is None:
-                    self._disabled_param = True
-                self._last_updated = now
-        elif self._last_updated is None:
-            self._disabled_param = True
+            self._attr_current_option = self._match_option(response.get("val"))
+        else:
+            self._attr_current_option = None
 
-    @property
-    def available(self) -> bool:
-        """Return True if base entity is available and parameter is supported."""
-        return super().available and not self._disabled_param
+        self._last_updated = now
+        self.async_write_ha_state()
 
     async def async_select_option(self, option: str) -> None:
         """Send selected option key to the inverter."""

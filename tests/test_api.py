@@ -60,6 +60,7 @@ from custom_components.dess_monitor.api.resolvers import data_resolvers as dr
 from custom_components.dess_monitor.api.resolvers.data_keys_map import SENSOR_KEYS_MAP
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "devcodes"
+ENDPOINT_DUMPS_DIR = Path(__file__).resolve().parents[1] / "endpoint_dumps"
 
 
 def _load_fixture(devcode: str, *parts: str) -> dict[str, Any]:
@@ -559,6 +560,7 @@ class TestResolversAndFixtures(unittest.TestCase):
             dr.resolve_battery_discharge_power(d2341, {"devcode": 2341}), 1086.8
         )
         self.assertEqual(dr.resolve_active_load_power(d2341, {"devcode": 2341}), 943.0)
+        self.assertEqual(dr.resolve_active_load_percentage(d2341, {"devcode": 2341}), 16.0)
         self.assertEqual(dr.resolve_charge_priority(d2341, {"devcode": 2341}), "PV First")
         self.assertEqual(dr.resolve_battery_capacity(d2341, {"devcode": 2341}), 52.0)
 
@@ -568,6 +570,7 @@ class TestResolversAndFixtures(unittest.TestCase):
         self.assertEqual(dr.resolve_battery_charging_current(d2376, {"devcode": 2376}), 9.8)
         self.assertEqual(dr.resolve_battery_discharge_current(d2376, {"devcode": 2376}), 0.0)
         self.assertEqual(dr.resolve_battery_charging_power(d2376, {"devcode": 2376}), 447.0)
+        self.assertEqual(dr.resolve_active_load_percentage(d2376, {"devcode": 2376}), 3.0)
         self.assertEqual(dr.resolve_output_priority(d2376, {"devcode": 2376}), "Utility")
         self.assertEqual(
             dr.resolve_charge_priority(d2376, {"devcode": 2376}),
@@ -577,6 +580,9 @@ class TestResolversAndFixtures(unittest.TestCase):
         # devcode 2376 (battery_mode)
         d2376_bat = _load_device_bundle("2376", subdir="battery_mode")
         self.assertGreater(dr.resolve_battery_voltage(d2376_bat, {"devcode": 2376}), 0.0)
+        self.assertEqual(dr.resolve_active_load_percentage(d2376_bat, {"devcode": 2376}), 34.0)
+        self.assertEqual(dr.resolve_battery_discharge_current(d2376_bat, {"devcode": 2376}), 43.4)
+        self.assertEqual(dr.resolve_battery_discharge_power(d2376_bat, {"devcode": 2376}), 2239.0)
 
         # devcode 2428
         d2428 = _load_device_bundle("2428")
@@ -585,8 +591,66 @@ class TestResolversAndFixtures(unittest.TestCase):
         self.assertAlmostEqual(
             dr.resolve_battery_charging_power(d2428, {"devcode": 2428}), 54.4
         )
+        self.assertEqual(dr.resolve_active_load_percentage(d2428, {"devcode": 2428}), 5.0)
         self.assertEqual(dr.resolve_pv_power(d2428, {"devcode": 2428}), 2.0)
         self.assertEqual(dr.resolve_battery_capacity(d2428, {"devcode": 2428}), 100.0)
+
+    def test_endpoint_dumps_q0048062245666_resolvers(self) -> None:
+        last_data = json.loads(
+            (ENDPOINT_DUMPS_DIR / "1766779973251__querySPDeviceLastData.json").read_text(
+                encoding="utf-8"
+            )
+        )["dat"]
+        pars = json.loads(
+            (ENDPOINT_DUMPS_DIR / "1766779975584__queryDeviceParsEs.json").read_text(
+                encoding="utf-8"
+            )
+        )["dat"]
+        energy_flow = json.loads(
+            (ENDPOINT_DUMPS_DIR / "1766779971949__webQueryDeviceEnergyFlowEs.json").read_text(
+                encoding="utf-8"
+            )
+        )["dat"]
+        data = {
+            "last_data": last_data,
+            "energy_flow": energy_flow,
+            "pars": pars,
+            "device_extra": {
+                "output_priority": resolve_output_priority_fallback(last_data),
+                "ctrl_values": {},
+            },
+        }
+        device_data = {"devcode": 2376}
+
+        self.assertEqual(dr.resolve_active_load_percentage(data, device_data), 13.0)
+        self.assertEqual(dr.resolve_active_load_power(data, device_data), 669.0)
+        self.assertEqual(dr.resolve_grid_in_power(data, device_data), 1262.0)
+        self.assertEqual(dr.resolve_battery_voltage(data, device_data), 50.1)
+        self.assertEqual(dr.resolve_battery_capacity(data, device_data), 90.0)
+        self.assertEqual(dr.resolve_battery_charging_current(data, device_data), 9.8)
+        self.assertEqual(dr.resolve_battery_charging_power(data, device_data), 420.0)
+        self.assertEqual(dr.resolve_battery_discharge_current(data, device_data), 0.0)
+        self.assertEqual(dr.resolve_battery_discharge_power(data, device_data), 0.0)
+        self.assertEqual(dr.resolve_grid_input_voltage(data, device_data), "222.9")
+        self.assertEqual(dr.resolve_grid_output_voltage(data, device_data), "223.6")
+        self.assertEqual(dr.resolve_grid_frequency(data, device_data), "60.01")
+        self.assertEqual(dr.resolve_pv_voltage(data, device_data), "28.6")
+        self.assertEqual(dr.resolve_pv_power(data, device_data), 0.0)
+        self.assertEqual(dr.resolve_dc_module_temperature(data, device_data), "37")
+        self.assertEqual(dr.resolve_inv_temperature(data, device_data), "41")
+        self.assertEqual(dr.resolve_output_priority(data, device_data), "SUB")
+        self.assertEqual(
+            dr.resolve_charge_priority(data, device_data),
+            "PV Is At The Same Level As Utility",
+        )
+
+        # Fallback without energy_flow: last_data reports W directly (must NOT multiply by 1000)
+        last_only = {"last_data": last_data, "energy_flow": {}, "pars": {}}
+        self.assertEqual(dr.resolve_active_load_power(last_only, device_data), 669.0)
+
+        # Fallback without last_data: energy_flow reports grid_active_power in kW (must scale to W)
+        flow_only = {"last_data": {}, "energy_flow": energy_flow, "pars": {}}
+        self.assertEqual(dr.resolve_grid_in_power(flow_only, device_data), 1262.0)
 
     def test_resolver_edge_cases_and_safety(self) -> None:
         # resolve_output_priority must never raise on missing keys or None

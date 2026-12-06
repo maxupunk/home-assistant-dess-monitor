@@ -41,15 +41,35 @@ DYNAMIC_UNIT_MAP: dict[str, tuple[SensorDeviceClass, str]] = {
     "%": (SensorDeviceClass.BATTERY, PERCENTAGE),
 }
 
+_SOURCE_PRIORITY: dict[DessSensorSource, int] = {
+    DessSensorSource.PARS_ES: 0,
+    DessSensorSource.SP_LAST_DATA: 1,
+}
+
 
 def _safe_parse_float(value: Any) -> float | None:
     """Safely parse raw dynamic sensor value as float."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _resolve_dynamic_device_class(unit: str, name: str) -> SensorDeviceClass | None:
+    """Resolve HA device_class for a dynamic raw sensor.
+
+    Avoid assigning SensorDeviceClass.BATTERY (and battery icon) to non-battery
+    percentage metrics such as Load Percent.
+    """
+    device_class, _ = DYNAMIC_UNIT_MAP[unit]
+    if unit == "%":
+        lower_name = name.lower()
+        if "battery" in lower_name or "soc" in lower_name:
+            return SensorDeviceClass.BATTERY
+        return None
+    return device_class
 
 
 def _extract_from_pars_es(data: dict[str, Any], par_id: str) -> Any:
@@ -107,15 +127,17 @@ class InverterDynamicSensor(SensorBase):
         super().__init__(inverter_device, coordinator)
         self._sensor_par_id: str = str(sensor_data["par"])
         self._sensor_source = sensor_source
+        param_name = str(sensor_data["name"])
         # Include sensor source in unique_id to avoid duplicates between PARS_ES and SP_LAST_DATA
         self._attr_unique_id = (
             f"{self._inverter_device.inverter_id}_raw_"
             f"{sensor_source.value}_{self._sensor_par_id}"
         )
-        self._attr_name = f"{self._inverter_device.name} Raw {sensor_data['name']}"
+        self._attr_name = f"{self._inverter_device.name} Raw {param_name}"
 
-        device_class, display_unit = DYNAMIC_UNIT_MAP[sensor_data["unit"]]
-        self._attr_device_class = device_class
+        unit_key = str(sensor_data["unit"])
+        _, display_unit = DYNAMIC_UNIT_MAP[unit_key]
+        self._attr_device_class = _resolve_dynamic_device_class(unit_key, param_name)
         self._attr_native_unit_of_measurement = display_unit
         self._attr_native_value = _safe_parse_float(sensor_data.get("val"))
 
@@ -133,19 +155,27 @@ class InverterDynamicSensor(SensorBase):
 
 
 def _is_valid_parameter(param: Any) -> bool:
-    """Return True if a raw API parameter dict has a supported unit."""
-    return (
-        isinstance(param, dict)
-        and "unit" in param
-        and param["unit"] in DYNAMIC_UNIT_MAP
-    )
+    """Return True if a raw API parameter dict is active, numeric, and has a supported unit."""
+    if not isinstance(param, dict):
+        return False
+    if param.get("status") in (1, "1"):
+        return False
+    if "unit" not in param or param["unit"] not in DYNAMIC_UNIT_MAP:
+        return False
+    return _safe_parse_float(param.get("val")) is not None
+
+
+def _candidate_rank(sensor_data: dict[str, Any], source: DessSensorSource) -> tuple[int, int]:
+    """Return preference rank tuple (prefer SP_LAST_DATA over PARS_ES, W over kW)."""
+    unit_rank = 1 if sensor_data.get("unit") == "W" else 0
+    return (_SOURCE_PRIORITY.get(source, 0), unit_rank)
 
 
 def create_dynamic_sensors(
     inverter_device: InverterDevice,
     coordinator: MainCoordinator,
 ) -> list[InverterDynamicSensor]:
-    """Build dynamic raw diagnostic sensors from coordinator payload."""
+    """Build deduplicated dynamic raw diagnostic sensors from coordinator payload."""
     coordinator_data = coordinator.data
     if not isinstance(coordinator_data, dict):
         return []
@@ -153,20 +183,7 @@ def create_dynamic_sensors(
     if not isinstance(data, dict):
         return []
 
-    sensors: list[InverterDynamicSensor] = []
-
-    pars_section = data.get("pars")
-    if isinstance(pars_section, dict):
-        for parameter in pars_section.get("parameter") or []:
-            if _is_valid_parameter(parameter) and "par" in parameter and "name" in parameter:
-                sensors.append(
-                    InverterDynamicSensor(
-                        inverter_device,
-                        coordinator,
-                        parameter,
-                        DessSensorSource.PARS_ES,
-                    )
-                )
+    candidates: list[tuple[dict[str, Any], DessSensorSource]] = []
 
     last_data_section = data.get("last_data")
     if isinstance(last_data_section, dict):
@@ -181,10 +198,8 @@ def create_dynamic_sensors(
                         and "id" in parameter
                         and "par" in parameter
                     ):
-                        sensors.append(
-                            InverterDynamicSensor(
-                                inverter_device,
-                                coordinator,
+                        candidates.append(
+                            (
                                 {
                                     "par": parameter["id"],
                                     "name": parameter["par"],
@@ -195,7 +210,32 @@ def create_dynamic_sensors(
                             )
                         )
 
-    return sensors
+    pars_section = data.get("pars")
+    if isinstance(pars_section, dict):
+        for parameter in pars_section.get("parameter") or []:
+            if (
+                _is_valid_parameter(parameter)
+                and "par" in parameter
+                and "name" in parameter
+            ):
+                candidates.append((parameter, DessSensorSource.PARS_ES))
+
+    # Deduplicate by normalized parameter name, keeping the highest-ranked candidate
+    best_by_name: dict[str, tuple[dict[str, Any], DessSensorSource]] = {}
+    for sensor_data, source in candidates:
+        norm_name = str(sensor_data["name"]).strip().lower()
+        if not norm_name:
+            continue
+        existing = best_by_name.get(norm_name)
+        if existing is None or _candidate_rank(sensor_data, source) > _candidate_rank(
+            existing[0], existing[1]
+        ):
+            best_by_name[norm_name] = (sensor_data, source)
+
+    return [
+        InverterDynamicSensor(inverter_device, coordinator, sensor_data, source)
+        for sensor_data, source in best_by_name.values()
+    ]
 
 
 __all__ = [

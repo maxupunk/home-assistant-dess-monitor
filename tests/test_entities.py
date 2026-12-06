@@ -697,30 +697,57 @@ class TestEntitiesWithHAStubs(unittest.TestCase):
                     "parameter": [
                         {"par": "bt_volt", "name": "Battery Volt", "val": "51.2", "unit": "V"},
                         {"par": "ignored", "name": "Bad Unit", "val": "1", "unit": "FOO"},
+                        {"par": "disabled", "name": "Disabled", "val": "10", "unit": "V", "status": 1},
+                        {"par": "bc_load", "name": "Output Active Power", "val": "2.2", "unit": "kW"},
+                        {"par": "bt_soc", "name": "Battery SOC", "val": "88", "unit": "%"},
                     ]
                 },
                 "last_data": {
                     "pars": {
                         "pv_": [
-                            {"id": "pv_pow", "par": "PV Pow", "val": "N/A", "unit": "W"}
-                        ]
+                            {"id": "pv_pow", "par": "PV Pow", "val": "120.0", "unit": "W"},
+                            {"id": "pv_bad", "par": "PV Bad", "val": "N/A", "unit": "W"},
+                        ],
+                        "bc_": [
+                            {"id": "bc_load", "par": "Output Active Power", "val": "2200", "unit": "W"},
+                            {"id": "bc_pct", "par": "Load Percent", "val": "32", "unit": "%"},
+                        ],
                     }
                 },
             }
         }
         _, device, coord, _ = self._make_device(data=payload)
         sensors = self.dynamic_sensor_mod.create_dynamic_sensors(device, coord)
+        by_uid = {s._attr_unique_id: s for s in sensors}
 
+        # Skips bad unit, status==1, and unparseable "N/A"; prefers SP_LAST_DATA W over PARS_ES kW
         self.assertEqual(
-            [s._attr_unique_id for s in sensors],
-            ["PN123_raw_pars_bt_volt", "PN123_raw_last_data_pv_pow"],
+            set(by_uid.keys()),
+            {
+                "PN123_raw_last_data_pv_pow",
+                "PN123_raw_last_data_bc_load",
+                "PN123_raw_last_data_bc_pct",
+                "PN123_raw_pars_bt_volt",
+                "PN123_raw_pars_bt_soc",
+            },
         )
-        self.assertEqual(sensors[0].native_value, 51.2)
-        self.assertIsNone(sensors[1].native_value)  # "N/A" safely parsed as None
+        self.assertEqual(by_uid["PN123_raw_pars_bt_volt"].native_value, 51.2)
+        self.assertEqual(by_uid["PN123_raw_last_data_bc_load"].native_unit_of_measurement, "W")
+
+        # "%" uses SensorDeviceClass.BATTERY only for battery/soc metrics, None for Load Percent
+        sensor_dc = sys.modules["homeassistant.components.sensor"].SensorDeviceClass
+        self.assertEqual(by_uid["PN123_raw_pars_bt_soc"].device_class, sensor_dc.BATTERY)
+        self.assertIsNone(by_uid["PN123_raw_last_data_bc_pct"].device_class)
+        self.assertEqual(by_uid["PN123_raw_last_data_bc_pct"].native_unit_of_measurement, "%")
+
+        # Subsequent runtime update with "N/A" safely resolves to None without crashing
+        coord.data["PN123"]["last_data"]["pars"]["pv_"][0]["val"] = "N/A"
+        by_uid["PN123_raw_last_data_pv_pow"]._handle_coordinator_update()
+        self.assertIsNone(by_uid["PN123_raw_last_data_pv_pow"].native_value)
 
         coord.data["PN123"]["last_data"]["pars"]["pv_"][0]["val"] = "350.5"
-        sensors[1]._handle_coordinator_update()
-        self.assertEqual(sensors[1].native_value, 350.5)
+        by_uid["PN123_raw_last_data_pv_pow"]._handle_coordinator_update()
+        self.assertEqual(by_uid["PN123_raw_last_data_pv_pow"].native_value, 350.5)
 
         sensor_state_class = sys.modules["homeassistant.components.sensor"].SensorStateClass
         for sensor in sensors:
@@ -1066,7 +1093,13 @@ class TestEntitiesWithHAStubs(unittest.TestCase):
         self.assertEqual(dyn_sel._attr_entity_category, entity_cat.CONFIG)
         self.assertIsNone(getattr(out_sel, "_attr_entity_category", None))
 
-        # Unknown value on first update marks parameter disabled/unavailable
+        # Key-based value matching (e.g. API returns key "1" instead of label "Normal")
+        dyn_sel._last_updated = None
+        coord.async_get_ctrl_value = AsyncMock(return_value={"val": "1"})
+        asyncio.run(dyn_sel.async_update())
+        self.assertEqual(dyn_sel.current_option, "Normal")
+
+        # Write-only / read-error parameter stays available with current_option=None
         dyn_sel2 = self.select_mod.InverterDynamicSettingSelect(
             device,
             coord,
@@ -1074,7 +1107,81 @@ class TestEntitiesWithHAStubs(unittest.TestCase):
         )
         coord.async_get_ctrl_value = AsyncMock(return_value={"err": 12})
         asyncio.run(dyn_sel2.async_update())
-        self.assertFalse(dyn_sel2.available)
+        self.assertTrue(dyn_sel2.available)
+        self.assertIsNone(dyn_sel2.current_option)
+
+    def test_endpoint_dumps_dynamic_dedup_and_select_cleanup(self) -> None:
+        dumps_root = Path(__file__).resolve().parent.parent / "endpoint_dumps"
+        pars_es = json.loads(
+            (dumps_root / "1766779975584__queryDeviceParsEs.json").read_text(encoding="utf-8")
+        )["dat"]
+        last_data = json.loads(
+            (dumps_root / "1766779973251__querySPDeviceLastData.json").read_text(encoding="utf-8")
+        )["dat"]
+        ctrl_fields = json.loads(
+            (dumps_root / "1766779979224__queryDeviceCtrlField.json").read_text(encoding="utf-8")
+        )["dat"]["field"]
+
+        hub, device, coord, _ = self._make_device(
+            inverter_id="Q0048062245666",
+            name="Anenji 6200W",
+            data={
+                "Q0048062245666": {
+                    "pars": pars_es,
+                    "last_data": last_data,
+                    "ctrl_fields": ctrl_fields,
+                    "device_extra": {"output_priority": "SUB"},
+                }
+            },
+        )
+        device.device_data["devcode"] = 2376
+
+        # 1) Dynamic raw sensors: strictly deduplicated by normalized parameter name
+        raw_sensors = self.dynamic_sensor_mod.create_dynamic_sensors(device, coord)
+        norm_names = [s._attr_name.lower() for s in raw_sensors]
+        self.assertEqual(len(norm_names), len(set(norm_names)))
+        self.assertEqual(len(raw_sensors), 16)
+
+        by_uid = {s._attr_unique_id: s for s in raw_sensors}
+        # Output Active Power kept from SP_LAST_DATA (W), not duplicated from PARS_ES (kW)
+        self.assertIn("Q0048062245666_raw_last_data_bc_load_active_power", by_uid)
+        self.assertNotIn("Q0048062245666_raw_pars_bc_load_active_power", by_uid)
+        self.assertEqual(
+            by_uid["Q0048062245666_raw_last_data_bc_load_active_power"].native_unit_of_measurement,
+            "W",
+        )
+        # Load Percent must NOT have BATTERY device_class; Battery percentage MUST have BATTERY
+        sensor_dc = sys.modules["homeassistant.components.sensor"].SensorDeviceClass
+        self.assertIsNone(by_uid["Q0048062245666_raw_last_data_bc_eybond_read_37"].device_class)
+        self.assertEqual(
+            by_uid["Q0048062245666_raw_pars_bt_battery_capacity"].device_class,
+            sensor_dc.BATTERY,
+        )
+
+        # 2) Select setup: skips duplicate output priority dynamic select (bse_eybond_ctrl_49)
+        entry = MagicMock()
+        entry.runtime_data = hub
+        entry.options = {"dynamic_settings": True}
+        selects: list = []
+        asyncio.run(self.select_mod.async_setup_entry(MagicMock(), entry, selects.extend))
+        select_uids = [e._attr_unique_id for e in selects]
+        self.assertIn("Q0048062245666_output_priority", select_uids)
+        self.assertNotIn("Q0048062245666_settings_bse_eybond_ctrl_49", select_uids)
+
+        # 3) Write-only/unreadable select fields remain available with current_option=None
+        write_only_ids = {
+            "Q0048062245666_settings_bat_eybond_ctrl_66",
+            "Q0048062245666_settings_sys_eybond_ctrl_95",
+            "Q0048062245666_settings_sys_exit_fault_mode",
+            "Q0048062245666_settings_sys_forced_eq_charging",
+            "Q0048062245666_settings_sys_eybond_ctrl_96",
+        }
+        coord.async_get_ctrl_value = AsyncMock(return_value={"err": 12, "desc": "ERR_FAIL"})
+        for sel in selects:
+            if sel._attr_unique_id in write_only_ids:
+                asyncio.run(sel.async_update())
+                self.assertTrue(sel.available, f"{sel._attr_unique_id} must stay available")
+                self.assertIsNone(sel.current_option)
 
 
 if __name__ == "__main__":

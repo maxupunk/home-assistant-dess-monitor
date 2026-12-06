@@ -150,7 +150,25 @@ def resolve_battery_discharge_power(
     )
 
 
-resolve_active_load_power = _make_float_resolver("active_load_power", scale=1000.0)
+def resolve_active_load_power(
+    data: Mapping[str, Any],
+    device_data: Mapping[str, Any] | None = None,
+) -> float:
+    """Resolve active load power in Watts, respecting explicit W/kW units."""
+    found = get_sensor_value_simple_entry("active_load_power", data, device_data)
+    if not found:
+        return 0.0
+    _, raw_val, unit = found
+    value = safe_float(raw_val)
+    if isinstance(unit, str):
+        normalized_unit = unit.strip().lower()
+        if normalized_unit == "kw":
+            return value * 1000.0
+        if normalized_unit == "w":
+            return value
+    return value * 1000.0
+
+
 resolve_active_load_percentage = _make_float_resolver("active_load_percentage")
 
 
@@ -179,7 +197,13 @@ def resolve_charge_priority(
     return CHARGE_PRIORITY_LABEL_MAP.get(raw_s.lower(), raw_s)
 
 
-resolve_grid_in_power = _make_float_resolver("grid_in_power")
+def resolve_grid_in_power(
+    data: Mapping[str, Any],
+    device_data: Mapping[str, Any] | None = None,
+) -> float:
+    """Resolve grid input power in Watts, scaling kW readings when needed."""
+    power = _resolve_power_watts("grid_in_power", data, device_data)
+    return power if power is not None else 0.0
 resolve_battery_capacity = _make_float_resolver("battery_capacity")
 resolve_grid_frequency = _make_raw_resolver("grid_frequency")
 resolve_pv_power = _make_power_watts_resolver("pv_power")
