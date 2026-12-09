@@ -586,6 +586,46 @@ class TestEntitiesWithHAStubs(unittest.TestCase):
         coord.last_update_success = False
         self.assertFalse(ent.available)
 
+    def test_zero_glitch_filter_holds_last_value_until_confirmed(self) -> None:
+        payload = {"PN123": {"device": {"status": 0}}}
+        _, device, coord, _ = self._make_device(data=payload)
+        readings = [80.0]
+        desc = self.init_sensors_mod.DessSensorEntityDescription(
+            key="battery_capacity_test",
+            name_suffix="Battery Capacity",
+            unique_suffix="battery_capacity_test",
+            value_fn=lambda data, device_data: readings[0],
+            zero_glitch_confirmations=3,
+        )
+        sensor = self.init_sensors_mod.ValueResolvingSensor(device, coord, desc)
+        self.assertEqual(sensor._attr_native_value, 80.0)
+
+        def push(value):
+            readings[0] = value
+            sensor._update_native_value()
+            return sensor._attr_native_value
+
+        # Transient zeros (and missing values) are ignored.
+        self.assertEqual(push(0.0), 80.0)
+        self.assertEqual(push(None), 80.0)
+        # A valid reading resets the streak.
+        self.assertEqual(push(79.0), 79.0)
+        self.assertEqual(push(0.0), 79.0)
+        self.assertEqual(push(0.0), 79.0)
+        # Third consecutive zero is accepted as real.
+        self.assertEqual(push(0.0), 0.0)
+        self.assertEqual(push(0.0), 0.0)
+
+    def test_zero_glitch_filter_enabled_for_battery_sensors_only(self) -> None:
+        by_key = {
+            d.key: d.zero_glitch_confirmations
+            for d in self.init_sensors_mod.STATIC_SENSOR_DESCRIPTIONS
+        }
+        self.assertEqual(by_key["battery"], 3)
+        self.assertEqual(by_key["battery_capacity"], 3)
+        self.assertEqual(by_key["grid_in_power"], 0)
+        self.assertEqual(by_key["battery_discharge_power"], 0)
+
     def test_static_sensor_unique_ids_and_no_deprecated_attrs(self) -> None:
         payload = {
             "PN123": {
@@ -977,6 +1017,17 @@ class TestEntitiesWithHAStubs(unittest.TestCase):
         coord.async_set_ctrl_param = AsyncMock(return_value=None)
         asyncio.run(dyn_num.async_set_native_value(55.5))
         self.assertEqual(dyn_num.native_value, 55.5)
+
+        # Integral values are sent without decimals ("90", not "90.0"): SoC
+        # fields reject the decimal form as out of range.
+        coord.async_set_ctrl_param = AsyncMock(return_value={"dat": "ok"})
+        asyncio.run(dyn_num.async_set_native_value(90.0))
+        coord.async_set_ctrl_param.assert_awaited_once_with(
+            device.device_data, "max_charge", "90"
+        )
+        self.assertEqual(dyn_num.native_value, 90.0)
+        self.assertEqual(self.number_mod.format_ctrl_number(52.4), "52.4")
+        self.assertEqual(self.number_mod.format_ctrl_number(7), "7")
 
         # Non-numeric API value during async_update must set native_value to None (not str)
         dyn_num._last_updated = None

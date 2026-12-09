@@ -23,6 +23,19 @@ SCAN_INTERVAL = timedelta(seconds=DEFAULT_MAIN_SCAN_INTERVAL)
 PARALLEL_UPDATES = 1
 
 
+def format_ctrl_number(value: float) -> str:
+    """Format a numeric control value for the DESS ``ctrlDevice`` API.
+
+    Some fields (e.g. the SoC percentage settings) reject a decimal payload such
+    as ``"90.0"`` with ``ERR_FAIL(Write Data Beyond The Acceptable Range)`` even
+    though ``"90"`` is accepted, so integral values are sent without decimals.
+    """
+    number = float(value)
+    if number.is_integer():
+        return str(int(number))
+    return f"{number:g}"
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: HubConfigEntry,
@@ -93,7 +106,7 @@ class InverterDynamicSettingNumber(DynamicSettingEntityBase, NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         """Send updated numeric value to the inverter."""
-        if not await self._async_write_ctrl_value(str(value)):
+        if not await self._async_write_ctrl_value(format_ctrl_number(value)):
             return
 
         self._attr_native_value = float(value)

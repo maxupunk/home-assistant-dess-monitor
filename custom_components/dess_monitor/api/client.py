@@ -32,6 +32,20 @@ AUTH_INVALIDATE_ERR_CODE: Final[int] = 10
 AUTH_INVALIDATE_ERR_CODES: Final[frozenset[int]] = frozenset(
     {AUTH_SIGN_ERR_CODE, AUTH_INVALIDATE_ERR_CODE}
 )
+# Login error codes that signal a cloud-side failure, not bad credentials:
+# 1 = generic ERR_FAIL (seen as "往ppr写入用户数据失败，response为null"),
+# >= 6000 = BPPE gateway failures ("BPPE-API调用失败").
+AUTH_TRANSIENT_ERR_CODE: Final[int] = 1
+AUTH_TRANSIENT_ERR_MIN_GATEWAY: Final[int] = 6000
+
+
+def is_transient_auth_error(err_code: Any) -> bool:
+    """Return True when a login error code is a server-side (retryable) failure."""
+    if not isinstance(err_code, int) or isinstance(err_code, bool):
+        return False
+    return err_code == AUTH_TRANSIENT_ERR_CODE or err_code >= AUTH_TRANSIENT_ERR_MIN_GATEWAY
+
+
 DEFAULT_COMPANY_KEY: Final[str] = "bnrl_frRFjEz8Mkn"
 DEFAULT_SOURCE: Final[str] = "1"
 DEFAULT_I18N: Final[str] = "en_US"
@@ -259,6 +273,15 @@ class DessApiClient:
                 username,
                 desc,
             )
+            if is_transient_auth_error(err_code):
+                # Server-side failure (e.g. ERR_FAIL "...response为null" or
+                # BPPE gateway errors): the credentials are not the problem, so
+                # let Home Assistant retry instead of starting a reauth flow.
+                raise DessRequestError(
+                    f"Transient DESS authentication failure (err={err_code}): {desc}",
+                    err_code=err_code,
+                    desc=desc,
+                )
             raise DessAuthError(
                 f"ErrorAuthFailed (err={err_code}): {desc}",
                 err_code=err_code,

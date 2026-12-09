@@ -110,6 +110,11 @@ class DessSensorEntityDescription(SensorEntityDescription):
     name_suffix: str
     unique_suffix: str
     value_fn: Callable[[dict[str, Any], dict[str, Any]], Any]
+    # Number of consecutive zero/None readings required before a previously
+    # valid non-zero value is replaced. The DESS cloud occasionally returns
+    # partial payloads where a field is missing and the resolver yields 0.0
+    # (e.g. battery SoC/voltage dropping to 0 for a single poll). 0 disables.
+    zero_glitch_confirmations: int = 0
 
 
 class SensorBase(DessMonitorEntity, SensorEntity):
@@ -136,7 +141,43 @@ class ValueResolvingSensor(SensorBase):
         )
         if description.options is not None:
             self._attr_options = list(description.options)
+        self._zero_streak = 0
         self._update_native_value()
+
+    def _filter_zero_glitch(self, value: Any) -> Any:
+        """Hold the last valid value while a zero/None reading is unconfirmed."""
+        required = self.entity_description.zero_glitch_confirmations
+        if required <= 0:
+            return value
+
+        is_zero = value is None or (
+            isinstance(value, (int, float)) and not isinstance(value, bool) and value == 0
+        )
+        if not is_zero:
+            self._zero_streak = 0
+            return value
+
+        previous = self._attr_native_value
+        has_previous = (
+            isinstance(previous, (int, float))
+            and not isinstance(previous, bool)
+            and previous != 0
+        )
+        if not has_previous:
+            return value
+
+        self._zero_streak += 1
+        if self._zero_streak >= required:
+            return value
+
+        _LOGGER.debug(
+            "Ignoring transient zero for %s (%d/%d), keeping %s",
+            self._attr_unique_id,
+            self._zero_streak,
+            required,
+            previous,
+        )
+        return previous
 
     def _update_native_value(self) -> None:
         """Resolve and assign native_value safely from current coordinator data."""
@@ -155,6 +196,8 @@ class ValueResolvingSensor(SensorBase):
                 err,
             )
             value = None
+
+        value = self._filter_zero_glitch(value)
 
         if (
             self.entity_description.device_class == SensorDeviceClass.ENUM
@@ -267,6 +310,7 @@ STATIC_SENSOR_DESCRIPTIONS: tuple[DessSensorEntityDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         suggested_display_precision=1,
+        zero_glitch_confirmations=3,
     ),
     DessSensorEntityDescription(
         key="battery_charge_current",
@@ -317,6 +361,7 @@ STATIC_SENSOR_DESCRIPTIONS: tuple[DessSensorEntityDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=PERCENTAGE,
         suggested_display_precision=0,
+        zero_glitch_confirmations=3,
     ),
     # Inverter sensors
     DessSensorEntityDescription(

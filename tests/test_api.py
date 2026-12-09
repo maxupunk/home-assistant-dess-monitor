@@ -230,6 +230,17 @@ class TestDessApiClient(unittest.IsolatedAsyncioTestCase):
             await DessApiClient(session=fail_session).auth_user("alice", "bad")
         self.assertEqual(ctx.exception.err_code, 12)
 
+        # Cloud-side login failures must be retryable, not a reauth trigger.
+        for code, desc in (
+            (1, "ERR_FAIL(往ppr写入用户数据失败，response为null)"),
+            (6000, "BPPE-API调用失败"),
+        ):
+            transient = _FakeSession([_FakeResponse({"err": code, "desc": desc})])
+            with self.assertRaises(DessApiError) as tctx:
+                await DessApiClient(session=transient).auth_user("alice", "x")
+            self.assertNotIsInstance(tctx.exception, DessAuthError)
+            self.assertEqual(tctx.exception.err_code, code)
+
     async def test_err_10_raises_auth_invalidate_even_when_raise_error_false(self) -> None:
         session = _FakeSession([_FakeResponse({"err": 10, "desc": "token expired"})])
         client = DessApiClient(session=session)
